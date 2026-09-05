@@ -24,12 +24,22 @@ from tqdm import tqdm
 try:
     from .dataset import WSIBagDataset, collate_fn, create_bag_dataset
     from .model import CLAM_MB, CLAM_SB
-    from .config_loader import allocate_training_run, load_config
+    from .config_loader import (
+        LOADER_BATCH_SIZE_DEFAULTS,
+        allocate_training_run,
+        load_config,
+        resolve_loader_batch_size,
+    )
     from .losses import GeneralizedCrossEntropyLoss
 except ImportError:
     from dataset import WSIBagDataset, collate_fn, create_bag_dataset
     from model import CLAM_MB, CLAM_SB
-    from config_loader import allocate_training_run, load_config
+    from config_loader import (
+        LOADER_BATCH_SIZE_DEFAULTS,
+        allocate_training_run,
+        load_config,
+        resolve_loader_batch_size,
+    )
     from losses import GeneralizedCrossEntropyLoss
 
 
@@ -190,6 +200,13 @@ def print_training_banner(
     print(f"Test samples: {len(test_dataset)}")
     print(f"Classes: {list(train_dataset.class_folders)}")
     print(f"Physical batch size: {batch_size}")
+    print(
+        f"Validation batch size: {resolve_loader_batch_size(config, 'validation')}"
+    )
+    print(
+        "Slide evaluation batch size: "
+        f"{resolve_loader_batch_size(config, 'slide')}"
+    )
     print(f"Gradient accumulation steps: {gradient_accumulation_steps}")
     print(f"Effective batch size: {effective_batch_size}")
     print(f"Max train tiles per bag: {tile_caps.get('train')}")
@@ -345,6 +362,16 @@ def _validate_training_config(config: Mapping[str, Any]) -> None:
         value = config.get(key, 1 if key == "gradient_accumulation_steps" else None)
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise ValueError(f"{key} must be a positive integer.")
+    validation_batch_size = config.get(
+        "validation_batch_size",
+        LOADER_BATCH_SIZE_DEFAULTS["validation"],
+    )
+    if (
+        isinstance(validation_batch_size, bool)
+        or not isinstance(validation_batch_size, int)
+        or validation_batch_size <= 0
+    ):
+        raise ValueError("validation_batch_size must be a positive integer.")
     num_workers = config.get("num_workers", 0)
     if isinstance(num_workers, bool) or not isinstance(num_workers, int) or num_workers < 0:
         raise ValueError("num_workers must be a nonnegative integer.")
@@ -722,12 +749,17 @@ def train(config_path: Optional[str] = None) -> Dict[str, str]:
 
     class_weights = compute_class_weights(train_dataset)
     train_loader = _make_loader(train_dataset, config, True, class_weights)
-    val_loader = _make_loader(val_dataset, config, False)
+    val_loader = _make_loader(
+        val_dataset,
+        config,
+        False,
+        batch_size=resolve_loader_batch_size(config, "validation"),
+    )
     val_slide_loader = _make_loader(
         val_slide_dataset,
         config,
         False,
-        batch_size=int(config.get("slide_evaluation_batch_size", 1)),
+        batch_size=resolve_loader_batch_size(config, "slide"),
     )
     model = create_model(config).to(device)
     criterion = create_classification_criterion(

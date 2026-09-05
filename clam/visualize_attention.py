@@ -30,17 +30,26 @@ except ImportError:  # pragma: no cover - optional thumbnail fallback.
 try:
     from .dataset import WSIBagDataset, collate_fn, create_bag_dataset
     from .model import CLAM_MB, CLAM_SB
-    from .config_loader import load_config
+    from .config_loader import (
+        load_config,
+        overlay_runtime_evaluation_batch_sizes,
+        resolve_loader_batch_size,
+    )
 except ImportError:
     from dataset import WSIBagDataset, collate_fn, create_bag_dataset
     from model import CLAM_MB, CLAM_SB
-    from config_loader import load_config
+    from config_loader import (
+        load_config,
+        overlay_runtime_evaluation_batch_sizes,
+        resolve_loader_batch_size,
+    )
 
 
 CLAMModel = Union[CLAM_SB, CLAM_MB]
 CHECKPOINT_SCHEMA = "canonical_clam_v1"
 EVIDENCE_RECONSTRUCTION_TOLERANCE = 1e-4
-EVIDENCE_QUANTILE = 0.99
+COLOR_QUANTILE = 0.99
+COLOR_EXTREME_TILE_COUNT = 2
 TOP_EVIDENCE_TILE_COUNT = 25
 NEAR_ZERO_EVIDENCE = 1e-12
 
@@ -179,6 +188,31 @@ def create_visualization_dataset(
     return dataset
 
 
+def resolve_visualization_loader_batch_size(
+    checkpoint_config: Mapping[str, Any],
+    runtime_config: Mapping[str, Any],
+    bag_level: str,
+) -> int:
+    """Resolve the physical visualization DataLoader batch size.
+
+    Runtime evaluation batch-size keys override the checkpoint so live YAML
+    changes apply without retraining.
+
+    Args:
+        checkpoint_config (Mapping[str, Any]): Frozen checkpoint configuration.
+        runtime_config (Mapping[str, Any]): Live YAML used for loader controls.
+        bag_level (str): ``tissue`` or ``slide``.
+
+    Returns:
+        int: Positive physical bag count per visualization batch.
+    """
+    loader_config = overlay_runtime_evaluation_batch_sizes(
+        checkpoint_config, runtime_config
+    )
+    role = "slide" if bag_level == "slide" else "evaluation"
+    return resolve_loader_batch_size(loader_config, role)
+
+
 def find_tissue_image(
     data_root: str,
     class_name: str,
@@ -248,6 +282,62 @@ def load_tissue_thumbnail(
     return None
 
 
+def _drop_extreme_magnitudes(
+    values: np.ndarray,
+    extreme_tile_count: int = COLOR_EXTREME_TILE_COUNT,
+) -> np.ndarray:
+    """Remove the largest-magnitude tiles before choosing a color limit.
+
+    Args:
+        values (np.ndarray): Finite one-dimensional values.
+        extreme_tile_count (int): Maximum number of largest-magnitude tiles to drop.
+
+    Returns:
+        np.ndarray: Remaining values, or the original array when too few tiles
+            would be left to estimate a stable limit.
+    """
+    if values.ndim != 1 or values.size == 0:
+        raise ValueError("Values must be a nonempty one-dimensional array.")
+    if extreme_tile_count < 0:
+        raise ValueError("extreme_tile_count must be nonnegative.")
+    keep_count = int(values.size) - extreme_tile_count
+    if extreme_tile_count == 0 or keep_count < 3:
+        return values
+    order = np.argpartition(np.abs(values), keep_count - 1)
+    return values[order[:keep_count]]
+
+
+def attention_color_limits(
+    attention: np.ndarray,
+    quantile: float = COLOR_QUANTILE,
+    extreme_tile_count: int = COLOR_EXTREME_TILE_COUNT,
+) -> Tuple[float, float]:
+    """Calculate robust attention color limits that ignore a few extreme tiles.
+
+    Args:
+        attention (np.ndarray): One-dimensional attention weights.
+        quantile (float): Upper quantile of the remaining tiles used as the
+            high limit. The complementary quantile is the low limit.
+        extreme_tile_count (int): Number of largest-magnitude tiles excluded
+            before the quantile is taken.
+
+    Returns:
+        Tuple[float, float]: Inclusive lower and upper color limits.
+    """
+    if attention.ndim != 1 or attention.size == 0:
+        raise ValueError("Attention must be a nonempty one-dimensional array.")
+    if not np.isfinite(attention).all():
+        raise ValueError("Attention values must be finite.")
+    if not 0.5 <= quantile < 1.0:
+        raise ValueError("Attention quantile must be in the interval [0.5, 1).")
+    remaining = _drop_extreme_magnitudes(attention, extreme_tile_count)
+    minimum = float(np.quantile(remaining, 1.0 - quantile))
+    maximum = float(np.quantile(remaining, quantile))
+    if maximum <= minimum:
+        maximum = minimum + NEAR_ZERO_EVIDENCE
+    return minimum, maximum
+
+
 def normalize_attention(attention: np.ndarray) -> np.ndarray:
     """Normalize one attention branch for color mapping.
 
@@ -255,11 +345,11 @@ def normalize_attention(attention: np.ndarray) -> np.ndarray:
         attention (np.ndarray): One-dimensional attention weights.
 
     Returns:
-        np.ndarray: Attention rescaled to the closed interval ``[0, 1]``.
+        np.ndarray: Attention rescaled to the closed interval ``[0, 1]``, with
+            values outside the robust limits clipped so outliers saturate.
     """
-    minimum = float(attention.min())
-    maximum = float(attention.max())
-    return (attention - minimum) / (maximum - minimum + 1e-12)
+    minimum, maximum = attention_color_limits(attention)
+    return np.clip((attention - minimum) / (maximum - minimum), 0.0, 1.0)
 
 
 def compute_tile_evidence(
@@ -365,13 +455,17 @@ def compute_tile_evidence(
 
 def evidence_color_limit(
     evidence: np.ndarray,
-    quantile: float = EVIDENCE_QUANTILE,
+    quantile: float = COLOR_QUANTILE,
+    extreme_tile_count: int = COLOR_EXTREME_TILE_COUNT,
 ) -> float:
     """Calculate a robust symmetric color limit for signed tile evidence.
 
     Args:
         evidence (np.ndarray): One-dimensional signed tile evidence.
-        quantile (float): Quantile of absolute evidence used as the limit.
+        quantile (float): Quantile of remaining absolute evidence used as the
+            limit after extreme tiles are dropped.
+        extreme_tile_count (int): Number of largest-magnitude tiles excluded
+            before the quantile is taken.
 
     Returns:
         float: Positive symmetric limit for a zero-centered colormap.
@@ -382,7 +476,8 @@ def evidence_color_limit(
         raise ValueError("Evidence values must be finite.")
     if not 0.0 < quantile <= 1.0:
         raise ValueError("Evidence quantile must be in the interval (0, 1].")
-    limit = float(np.quantile(np.abs(evidence), quantile))
+    remaining = _drop_extreme_magnitudes(evidence, extreme_tile_count)
+    limit = float(np.quantile(np.abs(remaining), quantile))
     return max(limit, NEAR_ZERO_EVIDENCE)
 
 
@@ -570,17 +665,7 @@ def save_attention_figure(
                 else None
             ),
         )
-        minimum = float(attention.min())
-        maximum = float(attention.max())
-        scalar_mappable = plt.cm.ScalarMappable(
-            cmap=plt.cm.jet,
-            norm=plt.Normalize(
-                vmin=minimum,
-                vmax=maximum if maximum > minimum else minimum + 1e-12,
-            ),
-        )
-        scalar_mappable.set_array([])
-        figure.colorbar(scalar_mappable, ax=axis, orientation="vertical", pad=0.04)
+        add_attention_colorbar(figure, axis, attention)
 
     figure.suptitle(
         f"Slide: {slide_name} | Tissue: {tissue_name}\n"
@@ -762,6 +847,97 @@ def save_evidence_figure(
     tqdm.write(f"Saved evidence heatmap to {output_path}")
 
 
+def add_attention_colorbar(
+    figure: plt.Figure,
+    axis: Axes,
+    attention: np.ndarray,
+    label: Optional[str] = None,
+) -> None:
+    """Attach a jet colorbar matching one attention panel's robust range.
+
+    Args:
+        figure (plt.Figure): Figure that owns the colorbar.
+        axis (Axes): Axis whose value range the colorbar describes.
+        attention (np.ndarray): One-dimensional attention weights.
+        label (Optional[str]): Optional colorbar label.
+
+    Returns:
+        None: The colorbar is added to ``figure``.
+    """
+    minimum, maximum = attention_color_limits(attention)
+    scalar_mappable = plt.cm.ScalarMappable(
+        cmap=plt.cm.jet,
+        norm=plt.Normalize(vmin=minimum, vmax=maximum),
+    )
+    scalar_mappable.set_array([])
+    colorbar = figure.colorbar(
+        scalar_mappable, ax=axis, orientation="vertical", pad=0.04
+    )
+    if label is not None:
+        colorbar.set_label(label)
+
+
+def prediction_highlight_bbox(is_correct: bool) -> Dict[str, Any]:
+    """Return a light green or light red title box for the predicted class.
+
+    Args:
+        is_correct (bool): Whether the predicted class matches the true class.
+
+    Returns:
+        Dict[str, Any]: Matplotlib title ``bbox`` style.
+    """
+    if is_correct:
+        return {
+            "facecolor": "lightgreen",
+            "alpha": 0.45,
+            "edgecolor": "forestgreen",
+        }
+    return {
+        "facecolor": "lightcoral",
+        "alpha": 0.45,
+        "edgecolor": "firebrick",
+    }
+
+
+def true_class_outline_bbox() -> Dict[str, Any]:
+    """Return an unfilled green title box for the true class.
+
+    Args:
+        None: The outline style is fixed.
+
+    Returns:
+        Dict[str, Any]: Matplotlib title ``bbox`` style with no face fill.
+    """
+    return {
+        "facecolor": "none",
+        "edgecolor": "forestgreen",
+        "linewidth": 1.8,
+    }
+
+
+def format_class_title(
+    class_name: str,
+    probability: Optional[float],
+    is_predicted: bool = False,
+) -> str:
+    """Build a class panel title from the class name and prediction probability.
+
+    Args:
+        class_name (str): Class display name.
+        probability (Optional[float]): Softmax probability for this class.
+        is_predicted (bool): Whether this class is the predicted label.
+
+    Returns:
+        str: Panel title, with a star when ``is_predicted`` is true.
+    """
+    title = (
+        class_name
+        if probability is None
+        else f"{class_name} ({probability:.3f})"
+    )
+    return f"★ {title}" if is_predicted else title
+
+
 def save_attention_evidence_figure(
     branch_attention: np.ndarray,
     class_evidence: np.ndarray,
@@ -780,8 +956,15 @@ def save_attention_evidence_figure(
     tile_size: int,
     thumbnail_size: int,
     render_dpi: int = 150,
+    class_probabilities: Optional[np.ndarray] = None,
 ) -> None:
-    """Save one figure with aligned attention above class evidence.
+    """Save a 2-by-(C+1) figure with mean attention above the original tissue.
+
+    The first column stacks the unweighted mean attention heatmap over the
+    source thumbnail. Remaining columns keep per-class attention over signed
+    evidence. A single shared attention branch still spans those class columns.
+    Only the top row has panel titles: mean attention, then either one shared
+    branch or one class name with its prediction probability.
 
     Args:
         branch_attention (np.ndarray): Attention shaped ``[K, N]``.
@@ -801,6 +984,8 @@ def save_attention_evidence_figure(
         tile_size (int): Tile size in level-zero source-image pixels.
         thumbnail_size (int): Maximum thumbnail width and height.
         render_dpi (int): Positive output resolution in dots per inch.
+        class_probabilities (Optional[np.ndarray]): Softmax probabilities shaped
+            ``[C]``. When omitted, class titles show only the class name.
 
     Returns:
         None: Combined attention/evidence figure is written to ``output_path``.
@@ -820,16 +1005,21 @@ def save_attention_evidence_figure(
         raise ValueError("Predicted index is outside the class range.")
     if render_dpi <= 0:
         raise ValueError("render_dpi must be positive.")
+    if class_probabilities is not None:
+        if class_probabilities.shape != (class_count,):
+            raise ValueError("Class probabilities must have shape [C].")
+        if not np.isfinite(class_probabilities).all():
+            raise ValueError("Class probabilities must be finite.")
 
     figure = plt.figure(figsize=(5 * (class_count + 1), 9))
-    grid = figure.add_gridspec(
-        2,
-        class_count + 1,
-        width_ratios=[1.2] + [1.0] * class_count,
-        hspace=0.32,
-        wspace=0.28,
-    )
-    original_axis = figure.add_subplot(grid[:, 0])
+    grid = figure.add_gridspec(2, class_count + 1, hspace=0.32, wspace=0.28)
+    mean_attention = branch_attention.mean(axis=0)
+    mean_axis = figure.add_subplot(grid[0, 0])
+    draw_attention(mean_axis, coordinates, mean_attention, tile_size)
+    mean_axis.set_title("Mean")
+    add_attention_colorbar(figure, mean_axis, mean_attention)
+
+    original_axis = figure.add_subplot(grid[1, 0])
     thumbnail = load_tissue_thumbnail(image_path, thumbnail_size)
     if thumbnail is None:
         original_axis.text(
@@ -837,9 +1027,9 @@ def save_attention_evidence_figure(
         )
     else:
         original_axis.imshow(thumbnail)
-    original_axis.set_title("Original", fontweight="bold")
     original_axis.axis("off")
 
+    is_correct = true_class == predicted_class
     if branch_attention.shape[0] == 1:
         attention_axes = [figure.add_subplot(grid[0, 1:])]
     else:
@@ -852,42 +1042,48 @@ def save_attention_evidence_figure(
     ):
         attention = branch_attention[branch_index]
         draw_attention(axis, coordinates, attention, tile_size)
-        axis.set_title(
-            "Attention — Shared"
-            if branch_attention.shape[0] == 1
-            else f"Attention — {branch_name}"
+        is_predicted = (
+            branch_attention.shape[0] == 1 or branch_index == predicted_index
         )
-        minimum = float(attention.min())
-        maximum = float(attention.max())
-        scalar_mappable = plt.cm.ScalarMappable(
-            cmap=plt.cm.jet,
-            norm=plt.Normalize(
-                vmin=minimum,
-                vmax=maximum if maximum > minimum else minimum + 1e-12,
+        is_true_class = (
+            branch_attention.shape[0] > 1 and str(branch_name) == true_class
+        )
+        branch_probability = (
+            None
+            if class_probabilities is None or branch_attention.shape[0] == 1
+            else float(class_probabilities[branch_index])
+        )
+        if is_predicted:
+            title_bbox: Optional[Dict[str, Any]] = prediction_highlight_bbox(
+                is_correct
+            )
+        elif is_true_class and not is_correct:
+            title_bbox = true_class_outline_bbox()
+        else:
+            title_bbox = None
+        axis.set_title(
+            "Shared"
+            if branch_attention.shape[0] == 1
+            else format_class_title(
+                branch_name, branch_probability, is_predicted
+            ),
+            fontweight="bold" if is_predicted else "normal",
+            bbox=title_bbox,
+        )
+        add_attention_colorbar(
+            figure,
+            axis,
+            attention,
+            label=(
+                "Attention weight" if branch_index == len(attention_axes) - 1 else None
             ),
         )
-        scalar_mappable.set_array([])
-        colorbar = figure.colorbar(
-            scalar_mappable, ax=axis, orientation="vertical", pad=0.04
-        )
-        if branch_index == len(attention_axes) - 1:
-            colorbar.set_label("Attention weight")
 
-    for class_index, class_name in enumerate(class_names):
+    for class_index in range(class_count):
         axis = figure.add_subplot(grid[1, class_index + 1])
         evidence = class_evidence[class_index]
         color_limit = evidence_color_limit(evidence)
         draw_evidence(axis, coordinates, evidence, tile_size, color_limit)
-        is_predicted = class_index == predicted_index
-        axis.set_title(
-            f"★ Evidence — {class_name}" if is_predicted else f"Evidence — {class_name}",
-            fontweight="bold" if is_predicted else "normal",
-            bbox=(
-                {"facecolor": "gold", "alpha": 0.35, "edgecolor": "darkorange"}
-                if is_predicted
-                else None
-            ),
-        )
         _, percentage = top_positive_evidence_contribution(
             evidence, float(bag_evidence_sums[class_index])
         )
@@ -914,21 +1110,16 @@ def save_attention_evidence_figure(
             scalar_mappable, ax=axis, orientation="vertical", pad=0.04
         )
         if class_index == class_count - 1:
-            colorbar.set_label(
-                "Signed logit evidence\n★ Predicted class highlighted"
-            )
+            colorbar.set_label("Signed logit evidence")
 
     figure.suptitle(
-        f"Slide: {slide_name} | Tissue: {tissue_name}\n"
-        f"True: {true_class} | Predicted: {predicted_class} "
-        f"({predicted_probability:.3f}) | Evidence: red supports, blue opposes",
+        f"Slide: {slide_name} | Tissue: {tissue_name}",
         fontsize=12,
         fontweight="bold",
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(output_path, dpi=render_dpi, bbox_inches="tight")
     plt.close(figure)
-    tqdm.write(f"Saved combined attention/evidence heatmap to {output_path}")
 
 
 def safe_filename(value: str) -> str:
@@ -1093,6 +1284,7 @@ def evaluate_with_attention(
                     predicted_probability = float(
                         probabilities[bag_index, predicted_index].item()
                     )
+                    bag_class_probabilities = probabilities[bag_index].numpy()
                     branch_names = (
                         list(class_names)
                         if isinstance(model, CLAM_MB)
@@ -1147,6 +1339,7 @@ def evaluate_with_attention(
                             "true_class": true_class,
                             "predicted_class": predicted_class,
                             "predicted_probability": predicted_probability,
+                            "class_probabilities": bag_class_probabilities,
                             "image_path": image_path,
                             "output_path": output_path,
                             "tile_size": tile_size,
@@ -1301,9 +1494,12 @@ def main() -> None:
         bag_level,
         max_bags,
     )
+    loader_batch_size = resolve_visualization_loader_batch_size(
+        checkpoint_config, launcher_config, bag_level
+    )
     dataloader = DataLoader(
         dataset,
-        batch_size=int(checkpoint_config.get("batch_size", 1)),
+        batch_size=loader_batch_size,
         shuffle=False,
         collate_fn=collate_fn,
         num_workers=int(checkpoint_config.get("num_workers", 0)),
@@ -1311,6 +1507,7 @@ def main() -> None:
     print(f"Using device: {device}")
     print(f"Render workers: {render_workers} | DPI: {render_dpi}")
     print(f"Model: {checkpoint_config['model_type']} | bag level: {bag_level}")
+    print(f"Visualization batch size: {loader_batch_size}")
     print(f"Split: {split} | bags: {len(dataset)} | classes: {class_folders}")
     results = evaluate_with_attention(
         model=model,

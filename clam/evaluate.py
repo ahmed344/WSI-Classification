@@ -24,11 +24,19 @@ from torch.utils.data import DataLoader
 
 try:
     from .dataset import WSIBagDataset, collate_fn, create_bag_dataset
-    from .config_loader import load_config
+    from .config_loader import (
+        load_config,
+        overlay_runtime_evaluation_batch_sizes,
+        resolve_loader_batch_size,
+    )
     from .train import MODEL_SCHEMA, create_model, seed_everything, seed_worker
 except ImportError:
     from dataset import WSIBagDataset, collate_fn, create_bag_dataset
-    from config_loader import load_config
+    from config_loader import (
+        load_config,
+        overlay_runtime_evaluation_batch_sizes,
+        resolve_loader_batch_size,
+    )
     from train import MODEL_SCHEMA, create_model, seed_everything, seed_worker
 
 
@@ -356,7 +364,8 @@ def run_level_split_evaluation(
 
     Args:
         model (nn.Module): Loaded canonical CLAM model.
-        config (Mapping[str, Any]): Exact checkpoint configuration.
+        config (Mapping[str, Any]): Checkpoint configuration, optionally with
+            runtime evaluation batch-size keys overlaid.
         class_folders (Sequence[str]): Exact checkpoint class order.
         device (torch.device): Compute device.
         output_dir (str): Artifact directory.
@@ -375,10 +384,8 @@ def run_level_split_evaluation(
     generator = torch.Generator().manual_seed(int(config["random_seed"]))
     num_workers = int(config.get("num_workers", 0))
     loader_arguments: Dict[str, Any] = {
-        "batch_size": (
-            int(config.get("slide_evaluation_batch_size", 1))
-            if level == "slide"
-            else int(config["batch_size"])
+        "batch_size": resolve_loader_batch_size(
+            config, "slide" if level == "slide" else "evaluation"
         ),
         "shuffle": False,
         "collate_fn": collate_fn,
@@ -493,6 +500,9 @@ def evaluate_checkpoint(
     levels, train_diagnostic = _evaluation_controls(
         runtime_config, primary_level, supplementary_level, include_train
     )
+    loader_config = overlay_runtime_evaluation_batch_sizes(
+        checkpoint_config, runtime_config
+    )
     splits = ["val", "test"]
     if train_diagnostic:
         splits.append("train")
@@ -511,7 +521,7 @@ def evaluate_checkpoint(
                 continue
             results[f"{level}/{split}"] = run_level_split_evaluation(
                 model,
-                checkpoint_config,
+                loader_config,
                 class_folders,
                 device,
                 output_dir,

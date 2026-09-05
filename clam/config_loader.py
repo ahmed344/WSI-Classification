@@ -19,6 +19,16 @@ _OPTIONS: Dict[str, Sequence[str]] = {
 _SPLITS = ("train", "val", "test")
 _RUN_ID_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{6}(?:_\d{2})?$")
 _EXPLICIT_PATH_KEYS = ("checkpoint", "evaluation_output", "attention_output")
+LOADER_BATCH_SIZE_DEFAULTS: Dict[str, int] = {
+    "validation": 128,
+    "evaluation": 128,
+    "slide": 64,
+}
+LOADER_BATCH_SIZE_KEYS: Dict[str, str] = {
+    "validation": "validation_batch_size",
+    "evaluation": "evaluation_batch_size",
+    "slide": "slide_evaluation_batch_size",
+}
 
 
 def clam_results_root(output_dir: str | Path) -> Path:
@@ -223,6 +233,15 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     config: Dict[str, Any] = dict(loaded)
     config.setdefault("q", 0.0)
     config.setdefault("epsilon", 0.0)
+    config.setdefault(
+        "validation_batch_size", LOADER_BATCH_SIZE_DEFAULTS["validation"]
+    )
+    config.setdefault(
+        "evaluation_batch_size", LOADER_BATCH_SIZE_DEFAULTS["evaluation"]
+    )
+    config.setdefault(
+        "slide_evaluation_batch_size", LOADER_BATCH_SIZE_DEFAULTS["slide"]
+    )
     _validate_config(config)
     config["input_dim"] = resolve_input_dim(config)
     config["feature_file_suffix"] = resolve_feature_file_suffix(config)
@@ -298,6 +317,56 @@ def resolve_feature_file_suffix(config: Mapping[str, Any]) -> str:
     return suffix
 
 
+def resolve_loader_batch_size(config: Mapping[str, Any], role: str) -> int:
+    """Resolve a physical DataLoader batch size for one non-training role.
+
+    Args:
+        config (Mapping[str, Any]): Configuration that may contain a batch-size
+            override for ``role``.
+        role (str): One of ``validation``, ``evaluation``, or ``slide``.
+
+    Returns:
+        int: Positive physical bag count per DataLoader batch.
+    """
+    if role not in LOADER_BATCH_SIZE_KEYS:
+        raise ValueError(
+            f"Unknown loader batch-size role '{role}'. Expected one of: "
+            + ", ".join(sorted(LOADER_BATCH_SIZE_KEYS))
+            + "."
+        )
+    key = LOADER_BATCH_SIZE_KEYS[role]
+    value = config.get(key, LOADER_BATCH_SIZE_DEFAULTS[role])
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"Config key '{key}' must be a positive integer.")
+    return int(value)
+
+
+def overlay_runtime_evaluation_batch_sizes(
+    checkpoint_config: Mapping[str, Any],
+    runtime_config: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Copy checkpoint config and apply runtime evaluation batch sizes.
+
+    Args:
+        checkpoint_config (Mapping[str, Any]): Frozen checkpoint configuration
+            used for the data contract.
+        runtime_config (Mapping[str, Any]): Live YAML used for loader controls.
+
+    Returns:
+        Dict[str, Any]: Checkpoint configuration with runtime
+            ``evaluation_batch_size`` and ``slide_evaluation_batch_size``
+            overlaid when those keys are present.
+    """
+    merged = dict(checkpoint_config)
+    for key in (
+        LOADER_BATCH_SIZE_KEYS["evaluation"],
+        LOADER_BATCH_SIZE_KEYS["slide"],
+    ):
+        if key in runtime_config:
+            merged[key] = runtime_config[key]
+    return merged
+
+
 def _validate_config(config: Mapping[str, Any]) -> None:
     """Validate canonical CLAM and dataset settings.
 
@@ -323,21 +392,15 @@ def _validate_config(config: Mapping[str, Any]) -> None:
         "attention_dim",
         "num_classes",
         "batch_size",
+        "validation_batch_size",
+        "evaluation_batch_size",
+        "slide_evaluation_batch_size",
         "gradient_accumulation_steps",
         "epochs",
         "lr_scheduler_patience_cls",
         "patience",
     ):
         _require_positive_int(config, key)
-    slide_batch_size = config.get("slide_evaluation_batch_size", 1)
-    if (
-        isinstance(slide_batch_size, bool)
-        or not isinstance(slide_batch_size, int)
-        or slide_batch_size <= 0
-    ):
-        raise ValueError(
-            "Config key 'slide_evaluation_batch_size' must be a positive integer."
-        )
     if int(config["num_classes"]) < 2:
         raise ValueError("Config key 'num_classes' must be at least 2.")
     _require_positive_int(config, "k_sample")

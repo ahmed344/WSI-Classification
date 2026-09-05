@@ -31,7 +31,9 @@ from config_loader import (
     apply_run_artifact_paths,
     clam_results_root,
     load_config,
+    overlay_runtime_evaluation_batch_sizes,
     resolve_latest_training_run,
+    resolve_loader_batch_size,
 )
 from losses import GeneralizedCrossEntropyLoss
 
@@ -154,6 +156,9 @@ def _pipeline_config(
         ("k_sample", 0, "k_sample"),
         ("q", 1.1, "q"),
         ("epsilon", 1.0, "epsilon"),
+        ("validation_batch_size", 0, "validation_batch_size"),
+        ("evaluation_batch_size", -1, "evaluation_batch_size"),
+        ("slide_evaluation_batch_size", True, "slide_evaluation_batch_size"),
     ],
 )
 def test_config_validation_rejects_invalid_values(
@@ -275,6 +280,8 @@ def test_config_validation_rejects_invalid_evaluation_controls(
         ("num_workers", True, "num_workers"),
         ("prefetch_factor", 0, "prefetch_factor"),
         ("prefetch_factor", 1.5, "prefetch_factor"),
+        ("validation_batch_size", 0, "validation_batch_size"),
+        ("validation_batch_size", True, "validation_batch_size"),
     ],
 )
 def test_training_config_rejects_invalid_loader_values(
@@ -321,6 +328,33 @@ def test_make_loader_uses_workers_and_prefetch_factor(tmp_path: Path) -> None:
     assert loader.prefetch_factor == 3
     assert loader.persistent_workers is False
     assert batch["features"].shape[0] == 2
+
+
+def test_make_loader_uses_validation_batch_size(tmp_path: Path) -> None:
+    """Verify a non-training loader uses ``validation_batch_size``.
+
+    Args:
+        tmp_path (Path): Pytest temporary directory.
+
+    Returns:
+        None: Assertions compare the loader batch size to the validation key.
+    """
+    _write_fixture_dataset(tmp_path)
+    config = _pipeline_config(tmp_path, "tissue")
+    config.update({"batch_size": 8, "validation_batch_size": 3})
+    dataset = create_bag_dataset(config, "val")
+
+    loader = train._make_loader(
+        dataset,
+        config,
+        training=False,
+        batch_size=resolve_loader_batch_size(config, "validation"),
+    )
+    batch = next(iter(loader))
+
+    assert loader.batch_size == 3
+    assert batch["features"].shape[0] == 3
+    assert resolve_loader_batch_size({"batch_size": 8}, "validation") == 128
 
 
 def test_generalized_cross_entropy_q_zero_matches_cross_entropy() -> None:
@@ -662,6 +696,100 @@ def test_slide_level_evaluation_writes_all_artifacts(tmp_path: Path) -> None:
         == "slide_val_confusion_matrix.png"
     )
     assert all(Path(path).is_file() for path in result["artifacts"].values())
+
+
+def test_tissue_evaluation_uses_evaluation_batch_size(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify tissue evaluation uses ``evaluation_batch_size``, not ``batch_size``.
+
+    Args:
+        tmp_path (Path): Temporary dataset and artifact root.
+        monkeypatch (pytest.MonkeyPatch): Fixture used to capture DataLoader size.
+
+    Returns:
+        None: Assertions verify the tissue loader batch size.
+    """
+    data_root = tmp_path / "data"
+    _write_fixture_dataset(data_root)
+    config = _pipeline_config(data_root, "tissue")
+    config["batch_size"] = 64
+    config["evaluation_batch_size"] = 1
+    model = train.create_model(config)
+    captured_batch_sizes: list[int] = []
+    original_loader = evaluate.DataLoader
+
+    def _capture_loader(*args: Any, **kwargs: Any) -> DataLoader:
+        """Record the DataLoader batch size and construct the original loader.
+
+        Args:
+            *args (Any): Positional DataLoader arguments.
+            **kwargs (Any): Keyword DataLoader arguments.
+
+        Returns:
+            DataLoader: Production DataLoader constructed with the same arguments.
+        """
+        captured_batch_sizes.append(int(kwargs["batch_size"]))
+        return original_loader(*args, **kwargs)
+
+    monkeypatch.setattr(evaluate, "DataLoader", _capture_loader)
+    evaluate.run_level_split_evaluation(
+        model=model,
+        config=config,
+        class_folders=["Class0", "Class1"],
+        device=torch.device("cpu"),
+        output_dir=str(tmp_path / "evaluation"),
+        level="tissue",
+        split="val",
+    )
+
+    assert captured_batch_sizes == [1]
+    overlaid = overlay_runtime_evaluation_batch_sizes(
+        {"evaluation_batch_size": 4, "slide_evaluation_batch_size": 2},
+        {"evaluation_batch_size": 8, "slide_evaluation_batch_size": 16},
+    )
+    assert overlaid["evaluation_batch_size"] == 8
+    assert overlaid["slide_evaluation_batch_size"] == 16
+
+
+def test_visualization_loader_uses_runtime_evaluation_batch_size() -> None:
+    """Verify attention visualization ignores checkpoint ``batch_size``.
+
+    Args:
+        None: This test uses in-memory configuration mappings.
+
+    Returns:
+        None: Assertions compare tissue and slide visualization batch sizes.
+    """
+    checkpoint_config = {
+        "batch_size": 512,
+        "evaluation_batch_size": 4,
+        "slide_evaluation_batch_size": 2,
+    }
+    runtime_config = {
+        "evaluation_batch_size": 8,
+        "slide_evaluation_batch_size": 16,
+    }
+
+    assert (
+        visualize_attention.resolve_visualization_loader_batch_size(
+            checkpoint_config, runtime_config, "tissue"
+        )
+        == 8
+    )
+    assert (
+        visualize_attention.resolve_visualization_loader_batch_size(
+            checkpoint_config, runtime_config, "slide"
+        )
+        == 16
+    )
+    assert (
+        visualize_attention.resolve_visualization_loader_batch_size(
+            {"batch_size": 512}, {}, "tissue"
+        )
+        == 128
+    )
 
 
 def test_training_records_slide_history_and_checkpoint_metric(
@@ -1084,22 +1212,48 @@ def test_sb_evidence_is_class_specific_with_shared_attention() -> None:
 
 
 def test_evidence_color_limit_uses_absolute_quantile() -> None:
-    """Verify evidence colors use a robust positive symmetric limit.
+    """Verify evidence colors ignore extreme tiles then use a quantile.
 
     Args:
         None.
 
     Returns:
-        None: The absolute 99th-percentile color limit is asserted.
+        None: The robust symmetric color limit is asserted.
     """
-    evidence = np.asarray([-4.0, -1.0, 0.0, 2.0], dtype=np.float64)
-    expected = float(np.quantile(np.abs(evidence), 0.99))
+    evidence = np.asarray(
+        [-0.4, -0.2, 0.0, 0.1, 0.3, 8.0], dtype=np.float64
+    )
+    remaining = visualize_attention._drop_extreme_magnitudes(evidence)
+    expected = float(
+        np.quantile(np.abs(remaining), visualize_attention.COLOR_QUANTILE)
+    )
     assert visualize_attention.evidence_color_limit(evidence) == pytest.approx(
         expected
     )
+    assert visualize_attention.evidence_color_limit(evidence) < 8.0
     assert visualize_attention.evidence_color_limit(
         np.zeros(3, dtype=np.float64)
     ) > 0.0
+
+
+def test_attention_color_limits_ignore_extreme_tiles() -> None:
+    """Verify attention color limits are not set by one or two tiles.
+
+    Args:
+        None.
+
+    Returns:
+        None: Robust limits exclude the largest-magnitude attention tiles.
+    """
+    attention = np.asarray(
+        [0.01, 0.02, 0.03, 0.04, 0.05, 0.90], dtype=np.float64
+    )
+    minimum, maximum = visualize_attention.attention_color_limits(attention)
+    assert maximum < 0.90
+    assert minimum < maximum
+    normalized = visualize_attention.normalize_attention(attention)
+    assert float(normalized[-1]) == pytest.approx(1.0)
+    assert float(normalized.min()) >= 0.0
 
 
 def test_attention_and_evidence_are_saved_in_one_figure(
@@ -1113,7 +1267,7 @@ def test_attention_and_evidence_are_saved_in_one_figure(
         monkeypatch (pytest.MonkeyPatch): Fixture used to observe output DPI.
 
     Returns:
-        None: The combined heatmap artifact is asserted.
+        None: The combined heatmap artifact and first-column titles are asserted.
     """
     coordinates = np.asarray(
         [[0.0, 0.0], [448.0, 0.0], [0.0, 448.0]], dtype=np.float64
@@ -1124,6 +1278,7 @@ def test_attention_and_evidence_are_saved_in_one_figure(
     )
     combined_path = tmp_path / "slide_tissue_attention.png"
     saved_dpi: Dict[str, Any] = {}
+    saved_titles: Dict[str, Any] = {}
     original_savefig = Figure.savefig
 
     def _capture_savefig(
@@ -1132,7 +1287,7 @@ def test_attention_and_evidence_are_saved_in_one_figure(
         *args: Any,
         **kwargs: Any,
     ) -> None:
-        """Capture render DPI while delegating to Matplotlib.
+        """Capture render DPI and axis titles while delegating to Matplotlib.
 
         Args:
             figure (Figure): Figure being saved.
@@ -1144,6 +1299,9 @@ def test_attention_and_evidence_are_saved_in_one_figure(
             None: The original save operation is completed.
         """
         saved_dpi["value"] = kwargs.get("dpi")
+        saved_titles["values"] = [
+            axis.get_title() for axis in figure.axes if axis.get_title()
+        ]
         original_savefig(figure, output_path, *args, **kwargs)
 
     monkeypatch.setattr(Figure, "savefig", _capture_savefig)
@@ -1161,6 +1319,7 @@ def test_attention_and_evidence_are_saved_in_one_figure(
         true_class="Class0",
         predicted_class="Class1",
         predicted_probability=0.7,
+        class_probabilities=np.asarray([0.3, 0.7], dtype=np.float64),
         image_path=None,
         output_path=combined_path,
         tile_size=448,
@@ -1170,6 +1329,20 @@ def test_attention_and_evidence_are_saved_in_one_figure(
 
     assert combined_path.is_file()
     assert saved_dpi["value"] == 72
+    assert "Mean" in saved_titles["values"]
+    assert "Shared" in saved_titles["values"]
+    assert "Original" not in saved_titles["values"]
+    assert "Class0 (0.300)" not in saved_titles["values"]
+    assert "★ Class1 (0.700)" not in saved_titles["values"]
+    assert visualize_attention.prediction_highlight_bbox(True)["facecolor"] == (
+        "lightgreen"
+    )
+    assert visualize_attention.prediction_highlight_bbox(False)["facecolor"] == (
+        "lightcoral"
+    )
+    true_outline = visualize_attention.true_class_outline_bbox()
+    assert true_outline["facecolor"] == "none"
+    assert true_outline["edgecolor"] == "forestgreen"
 
 
 def test_heatmap_tiles_use_one_vectorized_collection_per_axis() -> None:
