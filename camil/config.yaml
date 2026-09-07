@@ -1,0 +1,81 @@
+# CAMIL: paths are resolved relative to this YAML file.
+data_root: "../data/HE-MYO/Processed"  # Same processed class/slide tree as CLAM/LR.
+output_dir: "../data/HE-MYO/Results"  # New runs go into output_dir/camil/<timestamp>.
+
+# Match these feature settings to CLAM/LR when comparing the same data.
+feature_model: "uni2h"
+feature_model_suffixes:
+  default: "_features.pt"
+  hoptimus: "_features_hoptimus.pt"
+  uni2h: "_features_uni2h.pt"
+  genbio: "_features_genbio.pt"
+feature_model_input_dims:
+  default: 1536
+  hoptimus: 1536
+  uni2h: 1536
+  genbio: 4608
+num_classes: 5  # Must match the number of class folders; sorted names define labels.
+
+# The active upstream implementation uses 512-wide embeddings, eight heads,
+# 256 landmarks, local Q/K width 256 and gated MIL width 128.
+hidden_dim: 512  # Linear input projection only if extracted features differ in width.
+heads: 8
+dim_head: 64  # Must be divisible by heads when residual is enabled.
+num_landmarks: 256  # Fixed landmark count; reference left-zero padding is preserved.
+pinv_iterations: 6
+residual: true  # Preserve the upstream TensorFlow channels-last convolution layout.
+residual_kernel: 33  # Positive odd kernel size.
+neighbor_attention_dim: 256
+attention_dim: 128
+dropout: 0.0  # Upstream Nyström output dropout; no additional CLAM instance loss.
+
+# Spatial graph: nearest coordinates determine candidates; cosine feature
+# distances determine weights. Both counts INCLUDE the tile itself.
+candidate_neighbors: 16  # Normalize over up to 15 non-self cosine distances.
+neighbors: 8  # Retain self plus up to seven neighbors, as in the upstream loader.
+graph_scope: "tissue"  # tissue avoids connecting separate crops; slide uses a common WSI coordinate frame.
+
+# Exact CLAM/LR sample parity requires matching seed, ratios, feature suffix,
+# bag level, caps, sampling method, normalization, data tree, and training epoch.
+bag_level: "tissue"  # tissue or slide (concatenate all tissues from one slide).
+train_ratio: 0.8
+val_ratio: 0.1
+test_ratio: 0.1
+random_seed: 42
+feature_normalization: "none"  # none, l2, layer_norm.
+max_tiles_per_bag:
+  train: 2048  # Same cap as current CLAM. null uses all tiles, closest to upstream.
+  val: null
+  test: null
+tile_sampling: "random"  # random, uniform, first; graph rebuilt AFTER selection.
+
+# Upstream optimizer defaults; repository-style batching and stopping controls.
+batch_size: 32  # Bags per loader batch; graphs are processed sequentially.
+gradient_accumulation_steps: 1  # Effective bags/update = batch_size * this value.
+validation_batch_size: 64
+evaluation_batch_size: 1
+slide_evaluation_batch_size: 1
+num_workers: 16  # Increase for feature loading/CPU graph construction.
+prefetch_factor: 8  # Only used when num_workers > 0; workers restart each epoch.
+epochs: 100
+lr_cls: 0.0001
+weight_decay_cls: 0.0  # Upstream custom loss loop does not add declared Keras regularizers.
+lr_scheduler_factor_cls: 0.2
+lr_scheduler_patience_cls: 3
+patience: 10
+min_epochs_before_early_stopping: 10
+best_checkpoint_metric: "loss"  # loss, accuracy, balanced_accuracy, macro_f1, slide_balanced_accuracy.
+use_weighted_sampler: false  # Optional CLAM-style class-balanced bag draws.
+use_class_weighted_loss: true  # Optional inverse-frequency bag weights.
+q: 0.0  # 0 = original cross entropy; [0,1] enables CLAM's generalized loss.
+epsilon: 0.0  # 0 = original loss; [0,1) enables label smoothing.
+device: "auto"  # auto, cpu, cuda, or cuda:<index>.
+
+# Standalone evaluation always uses the checkpoint's frozen data/model settings.
+evaluation:
+  supplementary_bag_level: "slide"  # null disables; otherwise tissue or slide.
+  include_train: false  # Validation/test always evaluated when nonempty.
+  run_after_training: true  # When true, train.py runs standalone evaluation after saving checkpoints.
+paths:
+  checkpoint: null  # Training: new dated run. Evaluation: latest completed run.
+  evaluation_output: null  # Defaults to the selected checkpoint's evaluation_results/.

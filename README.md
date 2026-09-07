@@ -44,6 +44,7 @@ flowchart TB
 - `segmentation/` - Tissue detection, crop export, and OME magnification utility.
 - `feature_extraction/` - Tile dataset and embedding inference pipeline.
 - `clam/` - Dataset, CLAM model, training, evaluation, and attention visualization.
+- `camil/` - CAMIL context-aware MIL with matching CLAM/LR sampling and training/evaluation diagnostics.
 - `notebooks/` - Model usage and exploratory notebook scripts (jupytext format).
 - `environment.yml` - Conda environment definition.
 - `.devcontainer/` - Containerized development setup.
@@ -106,6 +107,19 @@ python clam/evaluate.py
 # (E) Generate attention heatmaps
 python clam/visualize_attention.py
 ```
+
+### CAMIL
+
+CAMIL uses the existing feature tensors and tile coordinates with CLAM-compatible
+slide splits and tile sampling. Configure `camil/config.yaml`, then run:
+
+```bash
+python -m camil.train --config camil/config.yaml
+python -m camil.evaluate --config camil/config.yaml
+```
+
+See [camil/README.md](camil/README.md) for architecture fidelity, configuration,
+checkpoints, diagnostic outputs, and synthetic tests.
 
 ### DG-SSM-MIL
 

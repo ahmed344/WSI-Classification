@@ -245,6 +245,7 @@ AGENTS.md
 CLAUDE.md
 .claude
 .codex
+prompt.txt
 
 # Marimo
 marimo/_static/

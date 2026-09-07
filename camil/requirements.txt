@@ -1,0 +1,9 @@
+# Runtime dependencies; use the same CUDA-compatible PyTorch build as CLAM.
+torch>=2.0
+numpy<2.0
+scipy
+scikit-learn
+PyYAML
+matplotlib
+seaborn
+tqdm
