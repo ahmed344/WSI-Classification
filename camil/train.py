@@ -143,6 +143,9 @@ def train(config_path: str | None = None) -> dict[str, str]:
     if config["evaluation"]["run_after_training"]:
         from camil.evaluate import evaluate_checkpoint
         evaluate_checkpoint(config_path, checkpoint_path=str(best_path))
+    if config["visualization"]["run_after_training"]:
+        from camil.visualize_attention import visualize_checkpoint
+        visualize_checkpoint(config_path, checkpoint_path=str(best_path))
     return {"best_checkpoint": str(best_path), "final_checkpoint": str(final_path),
             "history": str(history_path), "run_dir": str(run_dir)}
 

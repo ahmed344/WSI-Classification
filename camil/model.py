@@ -122,11 +122,14 @@ class CAMIL(nn.Module):
                 nn.init.zeros_(module.bias)
 
     def forward(self, features: torch.Tensor, edge_index: torch.Tensor,
-                edge_weight: torch.Tensor) -> dict[str, torch.Tensor]:
+                edge_weight: torch.Tensor, *,
+                return_tile_features: bool = False) -> dict[str, torch.Tensor]:
         """Classify one nonempty [N,D] bag and its directed weighted graph.
 
         Edges have shape [2,E], with query/source rows first. Sparse evaluation
         computes exactly the weighted row sums of upstream dense QK attention.
+        Optionally expose fused tile features for classifier evidence diagnostics;
+        this adds no parameters and does not change predictions.
         """
         if features.ndim != 2 or features.shape[0] == 0 or features.shape[1] != self.input_dim:
             raise ValueError("features must be a nonempty [N,input_dim] tensor.")
@@ -159,10 +162,13 @@ class CAMIL(nn.Module):
             # softmax([0,z]) == [1-sigmoid(z), sigmoid(z)], enabling shared CE.
             logits = torch.cat((torch.zeros_like(logits), logits), dim=-1)
         probabilities = logits.softmax(-1)
-        return {"logits": logits, "probabilities": probabilities,
+        output = {"logits": logits, "probabilities": probabilities,
                 "predictions": probabilities.argmax(-1), "embedding": embedding,
                 "attention_weights": attention, "neighbor_attention": alpha,
                 "neighbor_scores": raw}
+        if return_tile_features:
+            output["tile_features"] = fused
+        return output
 
 
 def create_model(config: Mapping[str, Any]) -> CAMIL:

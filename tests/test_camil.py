@@ -211,7 +211,8 @@ def test_pinv_identity_and_singular_are_finite():
 
 
 def test_accumulation_matches_full_batch_including_partial_window(tmp_path, synthetic_root):
-    path = write_config(tmp_path, synthetic_root)
+    # Compare deterministic updates independently of the editable training dropout.
+    path = write_config(tmp_path, synthetic_root, dropout=0.0)
     config = load_config(str(path))
     dataset = create_bag_dataset(config, "train")
     # Five bags exercise a full four-bag update and a one-bag tail.
@@ -251,6 +252,7 @@ def test_train_evaluate_and_frozen_contract(tmp_path, synthetic_root):
     history = json.loads(Path(artifacts["history"]).read_text())
     assert set(history) == {"train", "val", "val_slide"}
     assert len(history["train"]["loss"]) == 2
+    assert not (run_dir / "attention_heatmaps").exists()
     expected = evaluate_checkpoint(str(path))
     assert set(expected) == {"tissue_val", "slide_val", "tissue_test", "slide_test"}
     for result in expected.values():
@@ -289,3 +291,268 @@ def test_dated_runs_and_explicit_checkpoint_paths(tmp_path, synthetic_root):
     config = load_config(str(path))
     assert allocate_training_run(config) == explicit.parent
     assert config["paths"]["checkpoint"] == str(explicit)
+
+
+def make_visualization_checkpoint(tmp_path, root, **overrides):
+    """Save a small untrained model using the real checkpoint/data contract."""
+    from camil.model import MODEL_SCHEMA, create_model
+    path = write_config(tmp_path, root, **overrides)
+    config = load_config(str(path))
+    datasets = {split: create_bag_dataset(config, split) for split in ("train", "val", "test")}
+    model = create_model(config).eval()
+    checkpoint = tmp_path / "best_model.pth"
+    torch.save({"model_schema": MODEL_SCHEMA, "config": config,
+                "model_state_dict": model.state_dict(), "epoch": 3,
+                "class_folders": datasets["train"].class_folders,
+                "bag_level": config["bag_level"],
+                "split_manifest": {key: split_manifest(value) for key, value in datasets.items()}},
+               checkpoint)
+    return path, checkpoint, config, datasets, model
+
+
+@pytest.mark.parametrize("level,num_classes", [("tissue", 3), ("slide", 3), ("slide", 2)])
+def test_visualization_scores_context_and_frozen_contract(tmp_path, synthetic_root, level, num_classes):
+    from PIL import Image
+    from camil.visualize_attention import visualize_checkpoint
+    if num_classes == 2:
+        import shutil
+        shutil.rmtree(synthetic_root / "Gamma")
+    path, checkpoint, config, datasets, model = make_visualization_checkpoint(
+        tmp_path, synthetic_root, bag_level=level, num_classes=num_classes,
+        visualization={"attention_source": "both", "dpi": 40, "tile_size": 10,
+                       "render_workers": 2 if num_classes == 2 else 1})
+    selectors, expected = [], {}
+    for split, dataset in datasets.items():
+        dataset.set_epoch(2 if split == "train" else 0)
+        sample = dataset[0]
+        tissue_index = int(sample["tissue_indices"][0])
+        tissue = sample["tissue_names"][tissue_index]
+        slide_key = sample["provenance"]["slide_key"]
+        selector = f"{slide_key}/{tissue}"
+        selectors.append(selector)
+        image_path = synthetic_root / slide_key / f"{tissue}.png"
+        Image.new("RGB", (64, 32), (160, 80, 120)).save(image_path)
+        expected[split] = (sample, tissue_index)
+    # Launcher edits must not replace frozen model, data or split settings.
+    raw = yaml.safe_load(path.read_text())
+    raw.update(hidden_dim=16, random_seed=8, data_root="missing")
+    path.write_text(yaml.safe_dump(raw))
+    result = visualize_checkpoint(str(path), str(checkpoint),
+                                  splits=["train", "val", "test"], samples=selectors)
+    for split, summary in result.items():
+        assert summary["num_bags"] == 1
+        assert len(summary["results"]) == 1
+        row = summary["results"][0]
+        sample, tissue_index = expected[split]
+        mask = sample["tissue_indices"] == tissue_index
+        with torch.inference_mode():
+            output = model(sample["features"], sample["edge_index"], sample["edge_weight"])
+        with np.load(row["tile_scores_path"]) as saved:
+            for name in ("attention_weights", "neighbor_attention", "neighbor_scores"):
+                np.testing.assert_allclose(saved[name], output[name][mask].numpy(), atol=1e-7)
+            for name in ("coordinates", "tile_indices", "tissue_indices"):
+                np.testing.assert_array_equal(saved[name], sample[name][mask].numpy())
+        assert row["bag_num_tiles"] == len(sample["features"])
+        np.testing.assert_allclose(list(row["class_probabilities"].values()),
+                                   output["probabilities"][0].numpy(), atol=1e-7)
+        assert row["provenance"]["epoch"] == (2 if split == "train" else 0)
+        with Image.open(row["heatmap_path"]) as image:
+            image.verify()
+        with Image.open(row["evidence_heatmap_path"]) as image:
+            image.verify()
+        from camil.visualize_attention import compute_tile_evidence
+        with torch.inference_mode():
+            explained = model(sample["features"], sample["edge_index"], sample["edge_weight"],
+                              return_tile_features=True)
+            evidence = compute_tile_evidence(model, explained, "centered_logit")
+        with np.load(row["tile_scores_path"]) as saved:
+            np.testing.assert_allclose(saved["class_evidence"],
+                                       evidence["class_evidence"][:, mask].numpy(), atol=1e-7)
+            np.testing.assert_allclose(saved["bag_evidence_sums"] + saved["classifier_bias"],
+                                       saved["bag_target_scores"], atol=1e-6)
+        assert json.loads(Path(summary["summary_path"]).read_text())["results"] == summary["results"]
+    # A changed full manifest must fail even if the affected sample is filtered out.
+    next(synthetic_root.rglob("*_features.pt")).unlink()
+    with pytest.raises(ValueError, match="membership"):
+        visualize_checkpoint(str(path), str(checkpoint), splits=["train", "val", "test"], samples=selectors)
+
+
+def test_visualization_selection_caps_and_errors(tmp_path, synthetic_root):
+    from camil.visualize_attention import select_samples, visualize_checkpoint
+    path, checkpoint, config, datasets, _ = make_visualization_checkpoint(tmp_path, synthetic_root)
+    # Identical short slide names occur under several classes in this fixture.
+    chosen = datasets["test"]._bags[datasets["test"].indices[0]]["slide_key"]
+    select_samples(datasets, [chosen], 1)
+    assert len(datasets["test"]) == 1
+    assert all(record["slide_key"] == chosen for record in split_manifest(datasets["test"]))
+    with pytest.raises(ValueError, match="Samples not found"):
+        visualize_checkpoint(str(path), str(checkpoint), samples=["Unknown/Slide"])
+    wrong_split = next(record["slide_key"] for record in split_manifest(create_bag_dataset(config, "train")))
+    with pytest.raises(ValueError, match="Samples not found"):
+        visualize_checkpoint(str(path), str(checkpoint), samples=[wrong_split])
+    result = visualize_checkpoint(str(path), str(checkpoint), samples=[])
+    assert result["test"]["num_bags"] == 0
+    assert result["test"]["results"] == []
+
+
+def test_visualization_all_tiles_and_missing_thumbnail(tmp_path, synthetic_root):
+    from camil.visualize_attention import visualize_checkpoint
+    path, checkpoint, _, datasets, _ = make_visualization_checkpoint(
+        tmp_path, synthetic_root, bag_level="slide",
+        visualization={"splits": ["train"], "use_all_tiles": True, "max_bags": 1, "dpi": 30})
+    result = visualize_checkpoint(str(path), str(checkpoint))["train"]
+    assert len(result["results"]) == 2
+    assert all(row["bag_num_tiles"] == 10 for row in result["results"])
+    assert all(row["image_path"] is None for row in result["results"])
+    assert sum(row["attention_mass"] for row in result["results"]) == pytest.approx(1)
+    # Explicit raw exports remain normalized over the intact bag, not each tissue.
+    assert all(0 < row["attention_mass"] < 1 for row in result["results"])
+
+
+@pytest.mark.parametrize("setting,value", [("splits", "test"), ("splits", []),
+    ("splits", ["test", "test"]), ("samples", "Alpha/slide_00"),
+    ("samples", ["slide_00"]), ("samples", ["../slide_00"]),
+    ("attention_source", "class"), ("max_bags", 0), ("dpi", -1),
+    ("render_workers", 0), ("run_after_training", "false"), ("use_all_tiles", 1),
+    ("evidence", "true"), ("evidence_target", "probability"), ("evidence_classes", []),
+    ("evidence_classes", "Alpha"), ("evidence_classes", ["Alpha", "Alpha"])])
+def test_invalid_visualization_config(tmp_path, synthetic_root, setting, value):
+    path = write_config(tmp_path, synthetic_root, visualization={setting: value})
+    with pytest.raises(ValueError, match="visualization"):
+        load_config(str(path))
+
+
+def test_training_visualization_hook_uses_best_checkpoint(tmp_path, synthetic_root, monkeypatch):
+    calls = []
+    monkeypatch.setattr("camil.visualize_attention.visualize_checkpoint",
+                        lambda config_path, checkpoint_path: calls.append((config_path, checkpoint_path)))
+    path = write_config(tmp_path, synthetic_root, epochs=1,
+                        evaluation={"run_after_training": False},
+                        visualization={"run_after_training": True})
+    artifacts = train(str(path))
+    assert calls == [(str(path), artifacts["best_checkpoint"])]
+    assert load_config()["visualization"]["run_after_training"] is False
+
+
+@pytest.mark.parametrize("num_classes", [2, 3])
+@pytest.mark.parametrize("target", ["logit", "centered_logit"])
+@pytest.mark.parametrize("count", [1, 7])
+def test_class_evidence_reconstructs_scores_without_changing_model(num_classes, target, count):
+    from camil.visualize_attention import compute_tile_evidence
+    torch.manual_seed(23)
+    model = CAMIL(input_dim=4, num_classes=num_classes, hidden_dim=8, heads=2,
+                  dim_head=4, attention_dim=4, neighbor_attention_dim=4,
+                  num_landmarks=4, residual_kernel=3).eval()
+    with torch.no_grad():
+        model.classifier.bias.copy_(torch.linspace(-0.7, 0.9, model.classifier.out_features))
+    features = torch.randn(count, 4)
+    graph = build_neighbor_graph(features, torch.randn(count, 2))
+    with torch.inference_mode():
+        regular = model(features, *graph)
+        explained = model(features, *graph, return_tile_features=True)
+        for name, value in regular.items():
+            torch.testing.assert_close(value, explained[name], rtol=0, atol=0)
+        assert "tile_features" not in regular
+        evidence = compute_tile_evidence(model, explained, target)
+        reconstructed = evidence["class_evidence"].sum(1) + evidence["classifier_bias"]
+        expected = regular["logits"][0].double()
+        if target == "centered_logit":
+            expected = expected - expected.mean()
+            torch.testing.assert_close(evidence["class_evidence"].sum(0), torch.zeros(count, dtype=torch.float64),
+                                       atol=1e-6, rtol=1e-5)
+        torch.testing.assert_close(reconstructed, expected, atol=1e-6, rtol=1e-5)
+        torch.testing.assert_close(reconstructed.softmax(0), regular["probabilities"][0].double(),
+                                   atol=1e-6, rtol=1e-5)
+        if num_classes == 2:
+            if target == "logit":
+                assert torch.count_nonzero(evidence["class_evidence"][0]) == 0
+            else:
+                torch.testing.assert_close(evidence["class_evidence"][0],
+                                           -evidence["class_evidence"][1])
+        # A changed output cannot silently produce an apparently valid explanation.
+        inconsistent = {**explained, "logits": explained["logits"].clone()}
+        inconsistent["logits"][0, 0] += 1
+        with pytest.raises(ValueError, match="reconstruct"):
+            compute_tile_evidence(model, inconsistent, target)
+
+
+def test_centered_evidence_ignores_common_classifier_offset():
+    from camil.visualize_attention import compute_tile_evidence
+    torch.manual_seed(21)
+    model = CAMIL(input_dim=4, num_classes=3, hidden_dim=8, heads=2,
+                  dim_head=4, num_landmarks=4, residual_kernel=3).eval()
+    features = torch.randn(5, 4)
+    graph = build_neighbor_graph(features, torch.randn(5, 2))
+    with torch.no_grad():
+        before = model(features, *graph, return_tile_features=True)
+        original = compute_tile_evidence(model, before, "centered_logit")
+        model.classifier.weight.add_(torch.randn(1, 8))
+        model.classifier.bias.add_(2.0)
+        after = model(features, *graph, return_tile_features=True)
+        changed = compute_tile_evidence(model, after, "centered_logit")
+    torch.testing.assert_close(before["probabilities"], after["probabilities"])
+    torch.testing.assert_close(original["class_evidence"], changed["class_evidence"],
+                               atol=1e-6, rtol=1e-5)
+
+
+def test_evidence_class_selection_and_opt_out(tmp_path, synthetic_root):
+    from camil.visualize_attention import visualize_checkpoint
+    path, checkpoint, _, _, _ = make_visualization_checkpoint(
+        tmp_path, synthetic_root, visualization={"max_bags": 1, "dpi": 40,
+                                                "evidence_classes": ["Gamma", "Alpha"]})
+    summary = visualize_checkpoint(str(path), str(checkpoint))["test"]
+    row = summary["results"][0]
+    assert list(row["evidence_by_class"]) == ["Gamma", "Alpha"]
+    with np.load(row["tile_scores_path"]) as scores:
+        assert scores["evidence_class_names"].tolist() == ["Gamma", "Alpha"]
+        assert scores["class_evidence"].shape == (2, row["num_tiles"])
+    raw = yaml.safe_load(path.read_text())
+    raw["visualization"]["evidence_classes"] = ["Unknown"]
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="Evidence classes"):
+        visualize_checkpoint(str(path), str(checkpoint))
+    raw["visualization"].update(evidence_classes=None, evidence=False)
+    path.write_text(yaml.safe_dump(raw))
+    summary = visualize_checkpoint(str(path), str(checkpoint), output_dir=str(tmp_path / "disabled"))["test"]
+    row = summary["results"][0]
+    assert "evidence_heatmap_path" not in row
+    with np.load(row["tile_scores_path"]) as scores:
+        assert "class_evidence" not in scores
+    assert not list((tmp_path / "disabled").rglob("*_evidence.png"))
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("target", ["logit", "centered_logit"])
+def test_evidence_precision_with_tf32_autocast_and_chunking(device, target):
+    """Evidence matches a float64 reference even when inference allows TF32/AMP."""
+    from camil.visualize_attention import compute_tile_evidence
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    previous_precision = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("high")
+        torch.manual_seed(45)
+        model = CAMIL(input_dim=512, num_classes=5).to(device).eval()
+        # Cross the diagnostic's conversion chunk boundary with 512-wide tiles.
+        features = torch.randn(4101, 512, device=device)
+        attention = torch.randn(4101, device=device).softmax(0)
+        with torch.inference_mode():
+            logits = model.classifier((features * attention[:, None]).sum(0, keepdim=True))
+            output = {"tile_features": features, "attention_weights": attention, "logits": logits}
+            with torch.autocast(device_type=device, dtype=torch.bfloat16):
+                actual = compute_tile_evidence(model, output, target)
+            # Independent CPU reference centers per-tile outputs AFTER applying
+            # the original classifier, rather than centering its parameters.
+            reference = (features.cpu().double() @ model.classifier.weight.cpu().double().T).T
+            reference *= attention.cpu().double()[None]
+            expected_target = logits[0].double()
+            if target == "centered_logit":
+                reference -= reference.mean(0, keepdim=True)
+                expected_target -= expected_target.mean()
+            torch.testing.assert_close(actual["class_evidence"].cpu(), reference,
+                                       atol=1e-12, rtol=1e-10)
+            torch.testing.assert_close(actual["target_scores"], expected_target, rtol=0, atol=0)
+            assert actual["reconstruction_error"].max() < 1e-6
+        assert torch.get_float32_matmul_precision() == "high"
+    finally:
+        torch.set_float32_matmul_precision(previous_precision)

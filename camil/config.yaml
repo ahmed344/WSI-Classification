@@ -27,7 +27,7 @@ residual: true  # Preserve the upstream TensorFlow channels-last convolution lay
 residual_kernel: 33  # Positive odd kernel size.
 neighbor_attention_dim: 256
 attention_dim: 128
-dropout: 0.0  # Upstream Nyström output dropout; no additional CLAM instance loss.
+dropout: 0.1  # Upstream Nyström output dropout; no additional CLAM instance loss.
 
 # Spatial graph: nearest coordinates determine candidates; cosine feature
 # distances determine weights. Both counts INCLUDE the tile itself.
@@ -50,20 +50,20 @@ max_tiles_per_bag:
 tile_sampling: "random"  # random, uniform, first; graph rebuilt AFTER selection.
 
 # Upstream optimizer defaults; repository-style batching and stopping controls.
-batch_size: 32  # Bags per loader batch; graphs are processed sequentially.
-gradient_accumulation_steps: 1  # Effective bags/update = batch_size * this value.
+batch_size: 16  # Bags per loader batch; graphs are processed sequentially.
+gradient_accumulation_steps: 8  # Effective bags/update = batch_size * this value.
 validation_batch_size: 64
 evaluation_batch_size: 1
 slide_evaluation_batch_size: 1
-num_workers: 16  # Increase for feature loading/CPU graph construction.
+num_workers: 28  # Increase for feature loading/CPU graph construction.
 prefetch_factor: 8  # Only used when num_workers > 0; workers restart each epoch.
 epochs: 100
 lr_cls: 0.0001
-weight_decay_cls: 0.0  # Upstream custom loss loop does not add declared Keras regularizers.
+weight_decay_cls: 0.0001  # Upstream custom loss loop does not add declared Keras regularizers.
 lr_scheduler_factor_cls: 0.2
 lr_scheduler_patience_cls: 3
 patience: 10
-min_epochs_before_early_stopping: 10
+min_epochs_before_early_stopping: 0
 best_checkpoint_metric: "loss"  # loss, accuracy, balanced_accuracy, macro_f1, slide_balanced_accuracy.
 use_weighted_sampler: false  # Optional CLAM-style class-balanced bag draws.
 use_class_weighted_loss: true  # Optional inverse-frequency bag weights.
@@ -76,6 +76,39 @@ evaluation:
   supplementary_bag_level: "slide"  # null disables; otherwise tissue or slide.
   include_train: false  # Validation/test always evaluated when nonempty.
   run_after_training: true  # When true, train.py runs standalone evaluation after saving checkpoints.
+# Spatial visualization: python -m camil.visualize_attention --config camil/config.yaml
+# Uses the checkpoint's frozen model, classes, split membership and bag level.
+visualization:
+  run_after_training: false  # Opt in to rendering the BEST checkpoint after training.
+  splits: [test]  # Any combination of train, val (validation), test.
+  samples: null  # null = all bags in splits; [] = none. List exact IDs, e.g.:
+  # samples:
+  #   - "ClassName/SlideName"  # All tissues of this slide.
+  #   - "ClassName/OtherSlide/tissue_0"  # One tissue (basename without suffix).
+  # IDs must occur in the requested splits; typos raise an error.
+  # For slide bags, a tissue selector renders that tissue after FULL-bag inference.
+  max_bags: null  # Optional positive cap PER split, applied after sample selection.
+  use_all_tiles: false  # false keeps checkpoint tile caps/sampling; true removes caps.
+  # Training samples use checkpoint epoch - 1 for deterministic tile selection.
+  # Removing caps changes context, attention and potentially the bag prediction.
+  attention_source: "both"  # mil = upstream k_alpha; neighbor = alpha; both = both maps.
+  # Attention is shared across classes; MIL and neighbor maps are not class branches.
+  evidence: true  # Also save one signed classifier-evidence panel per selected class.
+  # Evidence always uses final MIL pooling weights, regardless of attention_source.
+  evidence_classes: null  # null = all classes; or a nonempty list of exact class names.
+  evidence_target: "centered_logit"  # centered_logit or logit.
+  # centered_logit: contributions to class logit minus mean logit across ALL classes.
+  # logit: contributions to the original model logits (matches CLAM/LR convention).
+  # Binary CAMIL uses [0,z]: logit gives zero class-0 evidence; centered gives [-z/2,z/2].
+  # Red raises the target score; blue lowers it. Evidence is not tile probability.
+  # Sum of tile evidence + separate classifier bias reconstructs the target score.
+  tile_size: 448  # Tile width/height in the coordinate CSV's pixel units (CLAM/LR).
+  thumbnail_size: 512  # Maximum tissue thumbnail width/height; missing images are allowed.
+  dpi: 150  # PNG resolution; 300 for larger exports.
+  render_workers: 1  # Independent rendering processes; increase if memory permits.
+  save_tile_scores: true  # Compressed NPZ: attention/evidence scores and aligned tile metadata.
+  # Color scaling uses robust per-tissue limits; evidence shares one limit across classes.
 paths:
   checkpoint: null  # Training: new dated run. Evaluation: latest completed run.
   evaluation_output: null  # Defaults to the selected checkpoint's evaluation_results/.
+  attention_output: null  # Defaults to the selected checkpoint's attention_heatmaps/.

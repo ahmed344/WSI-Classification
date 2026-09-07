@@ -34,7 +34,7 @@ def load_config(config_path: str | None = None) -> dict[str, Any]:
     config["feature_file_suffix"] = resolve_feature_file_suffix(config)
     for key in ("data_root", "output_dir"):
         config[key] = str(_resolve(config[key], path.parent))
-    for key in ("checkpoint", "evaluation_output"):
+    for key in ("checkpoint", "evaluation_output", "attention_output"):
         value = config["paths"].get(key)
         config["paths"][key] = str(_resolve(value, path.parent)) if value is not None else None
     return config
@@ -115,6 +115,44 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ValueError("evaluation.run_after_training must be boolean.")
     if not isinstance(config.get("device"), str):
         raise ValueError("device must be a string.")
+
+    validate_visualization(config.get("visualization"))
+
+
+def validate_visualization(settings: dict[str, Any]) -> None:
+    """Validate runtime heatmap controls without changing the saved model contract."""
+    if not isinstance(settings, dict):
+        raise ValueError("visualization must be a mapping.")
+    for key in ("run_after_training", "use_all_tiles", "save_tile_scores", "evidence"):
+        if type(settings.get(key)) is not bool:
+            raise ValueError(f"visualization.{key} must be boolean.")
+    splits = settings.get("splits")
+    if (not isinstance(splits, list) or not splits
+            or any(split not in ("train", "val", "test") for split in splits)
+            or len(set(splits)) != len(splits)):
+        raise ValueError("visualization.splits must be a nonempty unique list of train, val, test.")
+    samples = settings.get("samples")
+    if samples is not None and (not isinstance(samples, list) or any(
+            not isinstance(item, str) or len(item.split("/")) not in (2, 3)
+            or any(part in ("", ".", "..") for part in item.split("/"))
+            for item in samples)):
+        raise ValueError("visualization.samples must be null or a list of Class/Slide[/Tissue] IDs.")
+    for key in ("tile_size", "thumbnail_size", "dpi", "render_workers"):
+        if type(settings.get(key)) is not int or settings[key] < 1:
+            raise ValueError(f"visualization.{key} must be a positive integer.")
+    cap = settings.get("max_bags")
+    if cap is not None and (type(cap) is not int or cap < 1):
+        raise ValueError("visualization.max_bags must be a positive integer or null.")
+    if settings.get("attention_source") not in ("mil", "neighbor", "both"):
+        raise ValueError("visualization.attention_source must be mil, neighbor or both.")
+
+    if settings.get("evidence_target") not in ("logit", "centered_logit"):
+        raise ValueError("visualization.evidence_target must be logit or centered_logit.")
+    classes = settings.get("evidence_classes")
+    if classes is not None and (not isinstance(classes, list) or not classes
+            or any(not isinstance(name, str) or not name.strip() for name in classes)
+            or len(set(classes)) != len(classes)):
+        raise ValueError("visualization.evidence_classes must be null or a nonempty unique list of names.")
 
 
 def allocate_training_run(config: dict[str, Any]) -> Path:
