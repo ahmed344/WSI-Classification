@@ -93,7 +93,7 @@ visualization:
   # Removing caps changes context, attention and potentially the bag prediction.
   attention_source: "both"  # mil = upstream k_alpha; neighbor = alpha; both = both maps.
   # Attention is shared across classes; MIL and neighbor maps are not class branches.
-  evidence: true  # Also save one signed classifier-evidence panel per selected class.
+  evidence: true  # Combine attention, all-class absolute attribution, and class evidence in one PNG.
   # Evidence always uses final MIL pooling weights, regardless of attention_source.
   evidence_classes: null  # null = all classes; or a nonempty list of exact class names.
   evidence_target: "centered_logit"  # centered_logit or logit.

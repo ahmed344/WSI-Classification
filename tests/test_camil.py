@@ -358,8 +358,8 @@ def test_visualization_scores_context_and_frozen_contract(tmp_path, synthetic_ro
         assert row["provenance"]["epoch"] == (2 if split == "train" else 0)
         with Image.open(row["heatmap_path"]) as image:
             image.verify()
-        with Image.open(row["evidence_heatmap_path"]) as image:
-            image.verify()
+        assert row["heatmap_path"] == row["evidence_heatmap_path"] == row["attribution_heatmap_path"]
+        assert not list(Path(row["heatmap_path"]).parent.glob("*_evidence.png"))
         from camil.visualize_attention import compute_tile_evidence
         with torch.inference_mode():
             explained = model(sample["features"], sample["edge_index"], sample["edge_weight"],
@@ -368,6 +368,8 @@ def test_visualization_scores_context_and_frozen_contract(tmp_path, synthetic_ro
         with np.load(row["tile_scores_path"]) as saved:
             np.testing.assert_allclose(saved["class_evidence"],
                                        evidence["class_evidence"][:, mask].numpy(), atol=1e-7)
+            np.testing.assert_allclose(saved["attribution"],
+                                       evidence["class_evidence"][:, mask].abs().sum(0).numpy())
             np.testing.assert_allclose(saved["bag_evidence_sums"] + saved["classifier_bias"],
                                        saved["bag_target_scores"], atol=1e-6)
         assert json.loads(Path(summary["summary_path"]).read_text())["results"] == summary["results"]
@@ -496,8 +498,8 @@ def test_centered_evidence_ignores_common_classifier_offset():
 
 
 def test_evidence_class_selection_and_opt_out(tmp_path, synthetic_root):
-    from camil.visualize_attention import visualize_checkpoint
-    path, checkpoint, _, _, _ = make_visualization_checkpoint(
+    from camil.visualize_attention import compute_tile_evidence, visualize_checkpoint
+    path, checkpoint, _, datasets, model = make_visualization_checkpoint(
         tmp_path, synthetic_root, visualization={"max_bags": 1, "dpi": 40,
                                                 "evidence_classes": ["Gamma", "Alpha"]})
     summary = visualize_checkpoint(str(path), str(checkpoint))["test"]
@@ -506,6 +508,13 @@ def test_evidence_class_selection_and_opt_out(tmp_path, synthetic_root):
     with np.load(row["tile_scores_path"]) as scores:
         assert scores["evidence_class_names"].tolist() == ["Gamma", "Alpha"]
         assert scores["class_evidence"].shape == (2, row["num_tiles"])
+        sample = datasets["test"][0]
+        with torch.inference_mode():
+            output = model(sample["features"], sample["edge_index"], sample["edge_weight"],
+                           return_tile_features=True)
+            evidence = compute_tile_evidence(model, output, "centered_logit")
+        np.testing.assert_allclose(scores["attribution"],
+                                   evidence["class_evidence"].abs().sum(0).numpy())
     raw = yaml.safe_load(path.read_text())
     raw["visualization"]["evidence_classes"] = ["Unknown"]
     path.write_text(yaml.safe_dump(raw))
@@ -516,8 +525,10 @@ def test_evidence_class_selection_and_opt_out(tmp_path, synthetic_root):
     summary = visualize_checkpoint(str(path), str(checkpoint), output_dir=str(tmp_path / "disabled"))["test"]
     row = summary["results"][0]
     assert "evidence_heatmap_path" not in row
+    assert "attribution_heatmap_path" not in row
     with np.load(row["tile_scores_path"]) as scores:
         assert "class_evidence" not in scores
+        assert "attribution" not in scores
     assert not list((tmp_path / "disabled").rglob("*_evidence.png"))
 
 

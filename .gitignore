@@ -23,6 +23,7 @@ markdowns
 *.bin
 *.csv
 *.pdf
+*.docx
 .gitattributes
 config.json
 

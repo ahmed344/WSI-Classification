@@ -94,10 +94,15 @@ coordinate units. Missing tissue images produce a labeled thumbnail placeholder.
 
 ## Class evidence heatmaps
 
-Visualization now also writes `*_evidence.png`: one signed panel per class,
-with a common red/blue color scale across classes in each tissue. Red raises the
-chosen score and blue lowers it. The predicted class and bag probabilities are
-labeled. Configure:
+Visualization writes one combined `*_attention.png` per tissue. The first row
+contains the original thumbnail, selected attention maps, and an attribution map.
+Attribution sums the absolute tile evidence across **all** classes, including
+classes omitted by `evidence_classes`, with a separate magnitude colorbar.
+The second row contains the selected signed class evidence panels with one shared
+vertical red/blue colorbar. Red raises the chosen score and blue lowers it.
+Class titles show probabilities in parentheses. A filled green title box marks a
+correct prediction; a filled red box marks an incorrect prediction, with an
+unfilled green box around the true class when displayed. Configure:
 
 ```yaml
 visualization:
@@ -129,8 +134,10 @@ for both classes without inventing a second learned classifier.
 
 NPZ exports add `class_evidence` shaped `[selected_classes, tissue_tiles]`,
 `evidence_class_names`, `evidence_target`, `classifier_bias`, `bag_target_scores`,
-`bag_evidence_sums`, and `reconstruction_error`. JSON reports these diagnostics
-by class. Scores retain full-bag normalization when displaying individual
+`bag_evidence_sums`, `reconstruction_error`, and all-class `attribution` shaped
+`[tissue_tiles]`. JSON reports the evidence diagnostics by class;
+`heatmap_path`, `evidence_heatmap_path`, and `attribution_heatmap_path` point to
+the same combined PNG. Scores retain full-bag normalization when displaying individual
 tissues, and reconstruction is checked over the full bag before filtering.
 Evidence arithmetic uses chunked float64 calculations to avoid TF32/autocast
 rounding mismatches while preserving the original inference scores and global

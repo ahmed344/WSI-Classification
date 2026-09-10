@@ -17,6 +17,7 @@ if __package__ in (None, ""):
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.collections import PolyCollection
 import numpy as np
 import torch
 
@@ -24,11 +25,16 @@ from clam.train import seed_everything
 from clam.visualize_attention import (add_attention_colorbar, draw_attention,
                                       draw_evidence, evidence_color_limit,
                                       find_tissue_image, load_tissue_thumbnail,
-                                      safe_filename, validate_aligned_bag)
+                                      prediction_highlight_bbox, safe_filename,
+                                      tile_vertices, true_class_outline_bbox,
+                                      validate_aligned_bag)
 from camil.config_loader import load_config, resolve_checkpoint, validate_visualization
 from camil.dataset import create_bag_dataset
 from camil.model import MODEL_SCHEMA, create_model
 from camil.runtime import create_loader, resolve_device, split_manifest
+
+
+ATTENTION_COLORBAR_LABELS = {"MIL attention": "k_alpha", "Neighbor attention": "alpha"}
 
 
 def select_samples(datasets: dict, samples: list[str] | None, max_bags: int | None) -> None:
@@ -67,12 +73,13 @@ def save_attention_figure(*, maps: np.ndarray, names: list[str], coordinates: np
             axes[0].text(0.5, 0.5, "Thumbnail\nNot Available", ha="center", va="center")
         else:
             axes[0].imshow(thumbnail)
-        axes[0].set_title("Original")
+        axes[0].set_title("Original", pad=14)
         axes[0].axis("off")
         for axis, scores, name in zip(axes[1:], maps, names):
             draw_attention(axis, coordinates, scores, tile_size)
-            axis.set_title(name)
-            add_attention_colorbar(figure, axis, scores)
+            axis.set_title(name, pad=14)
+            add_attention_colorbar(figure, axis, scores,
+                                   label=ATTENTION_COLORBAR_LABELS.get(name))
         figure.suptitle(title, fontsize=11)
         figure.tight_layout()
         figure.savefig(output_path, dpi=dpi, bbox_inches="tight")
@@ -131,38 +138,80 @@ def compute_tile_evidence(model, output: dict, target: str) -> dict[str, torch.T
             "target_scores": logits, "reconstruction_error": error}
 
 
-def save_evidence_figure(*, evidence: np.ndarray, classes: list[str],
-                         probabilities: list[float], predicted_class: str,
-                         coordinates: np.ndarray, image_path: Path | None,
-                         output_path: Path, title: str, target: str,
-                         target_scores: np.ndarray, biases: np.ndarray,
-                         color_limit: float, tile_size: int, thumbnail_size: int,
-                         dpi: int) -> None:
-    """Render class panels on a shared symmetric scale using CLAM/LR rectangles."""
-    figure, axes = plt.subplots(1, len(classes) + 1, figsize=(4 * (len(classes) + 1), 4.5))
+def save_attention_evidence_figure(*, maps: np.ndarray, names: list[str],
+                                   evidence: np.ndarray, attribution: np.ndarray,
+                                   classes: list[str], probabilities: list[float],
+                                   predicted_class: str, true_class: str,
+                                   coordinates: np.ndarray, image_path: Path | None,
+                                   output_path: Path, title: str, target: str,
+                                   target_scores: np.ndarray, biases: np.ndarray,
+                                   color_limit: float, tile_size: int,
+                                   thumbnail_size: int, dpi: int) -> None:
+    """Save attention and all-class L1 attribution above shared-scale evidence."""
+    columns = max(len(names) + 2, len(classes))
+    figure = plt.figure(figsize=(4 * columns + 0.6, 8.5))
     try:
+        rows = figure.add_gridspec(2, 1, hspace=0.38)
+        top = rows[0].subgridspec(1, len(names) + 2, wspace=0.32)
+        original_axis = figure.add_subplot(top[0, 0])
         thumbnail = load_tissue_thumbnail(image_path, thumbnail_size)
         if thumbnail is None:
-            axes[0].text(0.5, 0.5, "Thumbnail\nNot Available", ha="center", va="center")
+            original_axis.text(0.5, 0.5, "Thumbnail\nNot Available", ha="center", va="center")
         else:
-            axes[0].imshow(thumbnail)
-        axes[0].set_title("Original")
-        axes[0].axis("off")
-        for index, (axis, name) in enumerate(zip(axes[1:], classes)):
+            original_axis.imshow(thumbnail)
+        original_axis.set_title("Original", pad=14)
+        original_axis.axis("off")
+        for index, (scores, name) in enumerate(zip(maps, names), start=1):
+            axis = figure.add_subplot(top[0, index])
+            draw_attention(axis, coordinates, scores, tile_size)
+            axis.set_title(name, pad=14)
+            add_attention_colorbar(figure, axis, scores,
+                                   label=ATTENTION_COLORBAR_LABELS.get(name))
+
+        attribution_axis = figure.add_subplot(top[0, -1])
+        attribution_limit = evidence_color_limit(attribution)
+        normalization = plt.Normalize(0, attribution_limit)
+        attribution_axis.add_collection(PolyCollection(
+            tile_vertices(coordinates, tile_size), linewidths=0, edgecolors="none",
+            facecolors=plt.cm.magma(normalization(attribution)), closed=True))
+        half_tile = tile_size / 2.0
+        attribution_axis.set_xlim(coordinates[:, 0].min() - half_tile,
+                                  coordinates[:, 0].max() + half_tile)
+        attribution_axis.set_ylim(coordinates[:, 1].max() + half_tile,
+                                  coordinates[:, 1].min() - half_tile)
+        attribution_axis.set_aspect("equal", adjustable="box")
+        attribution_axis.axis("off")
+        attribution_axis.set_title("Attribution (all classes)", pad=14)
+        figure.colorbar(plt.cm.ScalarMappable(norm=normalization, cmap="magma"),
+                        ax=attribution_axis, orientation="vertical", pad=0.04,
+                        label="Sum of absolute evidence")
+
+        bottom = rows[1].subgridspec(1, len(classes) + 1,
+                                    width_ratios=[1] * len(classes) + [0.05], wspace=0.3)
+        is_correct = predicted_class == true_class
+        for index, name in enumerate(classes):
+            axis = figure.add_subplot(bottom[0, index])
             draw_evidence(axis, coordinates, evidence[index], tile_size, color_limit)
             predicted = name == predicted_class
-            axis.set_title(f"{'Predicted: ' if predicted else ''}{name}\n"
-                           f"Bag probability: {probabilities[index]:.3f}",
-                           fontweight="bold" if predicted else "normal")
+            if predicted:
+                title_bbox = prediction_highlight_bbox(is_correct)
+            elif name == true_class and not is_correct:
+                title_bbox = true_class_outline_bbox()
+            else:
+                title_bbox = None
+            if title_bbox is not None:
+                title_bbox = {**title_bbox, "boxstyle": "square,pad=0.3"}
+            axis.set_title(f"{name} ({probabilities[index]:.3f})",
+                           fontweight="bold" if predicted else "normal", bbox=title_bbox, pad=14)
             axis.text(0.5, -0.08,
                       f"Bag target: {target_scores[index]:.3g} | Bias: {biases[index]:.3g}",
                       transform=axis.transAxes, ha="center", va="top", fontsize=8)
         label = "Centered logit evidence" if target == "centered_logit" else "Logit evidence"
-        figure.suptitle(f"{title}\n{label}: red raises, blue lowers the target score", fontsize=11)
-        figure.tight_layout(rect=(0, 0.08, 1, 1))
         scalar = plt.cm.ScalarMappable(norm=plt.Normalize(-color_limit, color_limit), cmap="RdBu_r")
-        figure.colorbar(scalar, ax=list(axes[1:]), orientation="horizontal",
-                        fraction=0.08, pad=0.18, label=label)
+        figure.colorbar(scalar, cax=figure.add_subplot(bottom[0, -1]),
+                        orientation="vertical", label=label)
+        figure.suptitle(title, fontsize=11)
+        figure.subplots_adjust(top=0.89, bottom=0.1, left=0.03, right=0.95)
         figure.savefig(output_path, dpi=dpi, bbox_inches="tight")
     finally:
         plt.close(figure)
@@ -195,10 +244,10 @@ def render_sample(model, sample: dict, device, classes: list[str], config: dict,
     keys, names = [], []
     if settings["attention_source"] in ("mil", "both"):
         keys.append("attention_weights")
-        names.append("MIL attention (k_alpha)")
+        names.append("MIL attention")
     if settings["attention_source"] in ("neighbor", "both"):
         keys.append("neighbor_attention")
-        names.append("Neighbor attention (alpha)")
+        names.append("Neighbor attention")
     records, futures = [], []
     for index, tissue_name in enumerate(tissue_names):
         sample_id = f"{slide_key}/{tissue_name}"
@@ -227,15 +276,10 @@ def render_sample(model, sample: dict, device, classes: list[str], config: dict,
         arguments = dict(maps=np.stack([tissue_scores[key] for key in keys]), names=names,
                          coordinates=coordinates[mask].numpy(), image_path=image_path,
                          output_path=output_path,
-                         title=f"Slide: {sample['slide_name']} | Tissue: {tissue_name}\n"
-                               f"True: {true_class} | Predicted: {classes[predicted]} "
-                               f"({probabilities[predicted]:.3f})",
+                         title=f"Slide: {sample['slide_name']} | Tissue: {tissue_name}",
                          tile_size=settings["tile_size"], thumbnail_size=settings["thumbnail_size"],
                          dpi=settings["dpi"])
-        if executor is None:
-            save_attention_figure(**arguments)
-        else:
-            futures.append(executor.submit(save_attention_figure, **arguments))
+        renderer = save_attention_figure
         record.update(heatmap_path=str(output_path),
                       image_path=str(image_path) if image_path else None,
                       attention_mass=float(tissue_scores["attention_weights"].sum()),
@@ -244,24 +288,21 @@ def render_sample(model, sample: dict, device, classes: list[str], config: dict,
         if evidence is not None:
             tissue_evidence = evidence["class_evidence"][:, mask.numpy()]
             selected_evidence = tissue_evidence[class_indices]
-            evidence_path = output_dir / f"{stem}_evidence.png"
-            evidence_arguments = dict(
+            # Attribution includes every classifier class, even when panels are filtered.
+            attribution = np.abs(tissue_evidence).sum(axis=0)
+            arguments.update(
+                attribution=attribution,
                 evidence=selected_evidence, classes=evidence_classes,
                 probabilities=[probabilities[i] for i in class_indices],
-                predicted_class=classes[predicted], coordinates=coordinates[mask].numpy(),
-                image_path=image_path, output_path=evidence_path, title=arguments["title"],
+                predicted_class=classes[predicted], true_class=true_class,
                 target=settings["evidence_target"],
                 target_scores=evidence["target_scores"][class_indices],
                 biases=evidence["classifier_bias"][class_indices],
                 # All classes set the scale, even when only a subset is displayed.
-                color_limit=max(evidence_color_limit(row) for row in tissue_evidence),
-                tile_size=settings["tile_size"], thumbnail_size=settings["thumbnail_size"],
-                dpi=settings["dpi"])
-            if executor is None:
-                save_evidence_figure(**evidence_arguments)
-            else:
-                futures.append(executor.submit(save_evidence_figure, **evidence_arguments))
-            record.update(evidence_heatmap_path=str(evidence_path),
+                color_limit=max(evidence_color_limit(row) for row in tissue_evidence))
+            renderer = save_attention_evidence_figure
+            record.update(evidence_heatmap_path=str(output_path),
+                          attribution_heatmap_path=str(output_path),
                           evidence_target=settings["evidence_target"],
                           evidence_by_class={name: {
                               "tissue_evidence_sum": float(tissue_evidence[i].sum()),
@@ -272,12 +313,17 @@ def render_sample(model, sample: dict, device, classes: list[str], config: dict,
                               for name, i in zip(evidence_classes, class_indices)})
             evidence_export = {
                 "class_evidence": selected_evidence,
+                "attribution": attribution,
                 "evidence_class_names": np.asarray(evidence_classes),
                 "evidence_target": np.asarray(settings["evidence_target"]),
                 "classifier_bias": evidence["classifier_bias"][class_indices],
                 "bag_target_scores": evidence["target_scores"][class_indices],
                 "bag_evidence_sums": evidence["class_evidence"].sum(axis=1)[class_indices],
                 "reconstruction_error": evidence["reconstruction_error"][class_indices]}
+        if executor is None:
+            renderer(**arguments)
+        else:
+            futures.append(executor.submit(renderer, **arguments))
         if settings["save_tile_scores"]:
             score_path = output_dir / f"{stem}_scores.npz"
             # Keep raw bag-normalized weights: never renormalize within a tissue.
@@ -369,8 +415,8 @@ def visualize_checkpoint(config_path: str | None = None, checkpoint_path: str | 
                 summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
                 summaries[split] = {**summary, "summary_path": str(summary_path)}
                 print(f"CAMIL {split}: {len(dataset)} bags, "
-                      f"{sum('heatmap_path' in row for row in records)} attention / "
-                      f"{sum('evidence_heatmap_path' in row for row in records)} evidence heatmaps; "
+                      f"{sum('heatmap_path' in row for row in records)} heatmap figures "
+                      f"({sum('evidence_heatmap_path' in row for row in records)} with evidence/attribution); "
                       f"{summary_path}", flush=True)
     finally:
         if executor is not None:
