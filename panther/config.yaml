@@ -73,7 +73,7 @@ training:
   # Every epoch validates both levels; this chooses which validation stream
   # controls the per-head checkpoint and run-root head selection.
   checkpoint_level: "tissue"      # Options: tissue, slide
-  epochs: 500
+  epochs: 2000
   batch_size: 512
   learning_rate: 0.0001
   weight_decay: 0.00001
@@ -90,7 +90,7 @@ training:
   # Each models/<output_type>/best_model.pth follows this rule. The run-root
   # best_model.pth then copies the selected-epoch head with the highest
   # validation balanced accuracy (ties: lower val loss, then config order).
-  checkpoint_selection: "best_val_balanced_accuracy"
+  checkpoint_selection: "best_val_loss"
 
 # Evaluation outputs mirror CLAM: JSON report, CSV/JSON predictions, and matrix PNG.
 evaluation:
@@ -105,7 +105,7 @@ evaluation:
 # categorical palette. Here a slide-level GMM is rendered over every aligned
 # tissue image belonging to that slide.
 visualization:
-  run_after_training: false     # When true, train_panther runs visualization after training (and evaluation if both are enabled)
+  run_after_training: true     # When true, train_panther runs visualization after training (and evaluation if both are enabled)
   split: "test"                 # Options: train, val, test
   max_slides: null              # null renders the complete selected split
   tile_size: 448                # Stored CSV coordinates are tile centers

@@ -31,16 +31,16 @@ dropout: 0.1  # Upstream Nyström output dropout; no additional CLAM instance lo
 
 # Spatial graph: nearest coordinates determine candidates; cosine feature
 # distances determine weights. Both counts INCLUDE the tile itself.
-candidate_neighbors: 16  # Normalize over up to 15 non-self cosine distances.
-neighbors: 8  # Retain self plus up to seven neighbors, as in the upstream loader.
+candidate_neighbors: 25  # Normalize over up to 24 non-self cosine distances.
+neighbors: 9  # Retain self plus up to 8 neighbors, as in the upstream loader.
 graph_scope: "tissue"  # tissue avoids connecting separate crops; slide uses a common WSI coordinate frame.
 
 # Exact CLAM/LR sample parity requires matching seed, ratios, feature suffix,
 # bag level, caps, sampling method, normalization, data tree, and training epoch.
 bag_level: "tissue"  # tissue or slide (concatenate all tissues from one slide).
 train_ratio: 0.8
-val_ratio: 0.1
-test_ratio: 0.1
+val_ratio: 0.2
+test_ratio: 0.0
 random_seed: 42
 feature_normalization: "none"  # none, l2, layer_norm.
 max_tiles_per_bag:
@@ -79,8 +79,8 @@ evaluation:
 # Spatial visualization: python -m camil.visualize_attention --config camil/config.yaml
 # Uses the checkpoint's frozen model, classes, split membership and bag level.
 visualization:
-  run_after_training: false  # Opt in to rendering the BEST checkpoint after training.
-  splits: [test]  # Any combination of train, val (validation), test.
+  run_after_training: true  # Opt in to rendering the BEST checkpoint after training.
+  splits: [val]  # Any combination of train, val (validation), test.
   samples: null  # null = all bags in splits; [] = none. List exact IDs, e.g.:
   # samples:
   #   - "ClassName/SlideName"  # All tissues of this slide.

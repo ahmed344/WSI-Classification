@@ -1,7 +1,9 @@
 FROM nvcr.io/nvidia/pyg:26.01-py3
 
+RUN apt-get update && apt-get install -y wget iproute2 && rm -rf /var/lib/apt/lists/*
+
 # [Optional] Set the default user. Omit if you want to keep the default as root.
-USER 1000
+USER ubuntu
 
 # Install mamba-ssm from the wheel matching nvcr.io/nvidia/pyg:26.01-py3.
 RUN pip install --no-cache-dir \

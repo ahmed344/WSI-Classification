@@ -7,6 +7,7 @@ notebooks
 presentation
 reports
 markdowns
+tmp
 
 # Images
 *.png
@@ -24,6 +25,7 @@ markdowns
 *.csv
 *.pdf
 *.docx
+*.pptx
 .gitattributes
 config.json
 
