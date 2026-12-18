@@ -37,6 +37,7 @@ def _signature() -> Dict[str, Any]:
         Dict[str, Any]: Signature matching ``reuse_signature`` output.
     """
     return {
+        "magnification": None,
         "random_seed": 42,
         "train_ratio": 0.8,
         "val_ratio": 0.1,
@@ -321,6 +322,7 @@ def test_reuse_signature_ignores_extractor_and_prototype_count() -> None:
     first = _resolved_config("uni2h", 16, 1536)
     second = _resolved_config("genbio", 32, 4608)
     assert reuse_signature(first) == reuse_signature(second)
+    assert reuse_signature(first) != reuse_signature({**second, "magnification": 20})
     second["training"] = dict(second["training"])
     second["training"]["epochs"] = 50
     assert reuse_signature(first) != reuse_signature(second)
@@ -386,6 +388,7 @@ def test_has_complete_evaluation_requires_every_head_and_split(
     )
     output_types = ("allcat", "pi", "mean", "variance")
     assert has_complete_evaluation(complete, output_types)
+    assert not has_complete_evaluation(complete, output_types, magnification=20)
     assert not has_complete_evaluation(incomplete, output_types)
 
 

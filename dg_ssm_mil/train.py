@@ -57,6 +57,8 @@ except ImportError:
     )
     from model import DGSSMMILModel  # type: ignore
 
+from feature_extraction.scales import check_magnification
+
 
 def set_random_seeds(random_seed: int) -> None:
     """
@@ -650,7 +652,11 @@ def _orchestrate_repeats(config_path: str | None, repeats: int) -> None:
             repeat_config["paths"]["training_report"], "r", encoding="utf-8"
         ) as report_file:
             reports.append(json.load(report_file))
-    aggregate: Dict[str, Any] = {"repeats": repeats, "reports": reports}
+    aggregate: Dict[str, Any] = {
+        "magnification": config["magnification"],
+        "repeats": repeats,
+        "reports": reports,
+    }
     for split_name in ("val_metrics", "test_metrics"):
         aggregate[split_name] = {}
         for metric_name in ("auc", "accuracy", "balanced_accuracy"):
@@ -848,6 +854,7 @@ def main() -> None:
             save_json(
                 config["paths"]["training_report"],
                 {
+                    "magnification": config["magnification"],
                     "best_epoch": best_epoch,
                     "best_checkpoint_metric": metric_name,
                     "best_metric_value": best_metric,
@@ -877,12 +884,14 @@ def main() -> None:
     best_checkpoint = torch.load(
         config["paths"]["checkpoint"], map_location=device, weights_only=False
     )
+    check_magnification(config, best_checkpoint["config"])
     model.load_state_dict(best_checkpoint["model_state_dict"])
     test_metrics = validate(model, test_loader, criterion, device)
     save_json(
         config["paths"]["training_report"],
         {
             "repeat_index": repeat_index,
+            "magnification": config["magnification"],
             "random_seed": int(config["random_seed"]),
             "best_epoch": best_epoch,
             "best_checkpoint_metric": metric_name,
@@ -897,6 +906,7 @@ def main() -> None:
         config["paths"]["training_history"],
         {
             "history": history,
+            "magnification": config["magnification"],
             "best_epoch": best_epoch,
             "best_checkpoint_metric": metric_name,
             "best_metric_value": best_metric,

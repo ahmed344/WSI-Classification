@@ -98,7 +98,10 @@ def run_integration() -> bool:
         config = load_config()
         genbio_config = dict(config)
         genbio_config["feature_model"] = "genbio"
-        assert resolve_feature_file_suffix(genbio_config) == "_features_genbio.pt"
+        assert genbio_config["magnification"] == 20
+        assert resolve_feature_file_suffix(genbio_config) == "_features_genbio_20x.pt"
+        legacy = {**genbio_config, "magnification": None}
+        assert resolve_feature_file_suffix(legacy) == "_features_genbio.pt"
         assert resolve_input_dim(genbio_config) == 4608
         device = torch.device(resolve_device(config))
         model = DGSSMMILModel(

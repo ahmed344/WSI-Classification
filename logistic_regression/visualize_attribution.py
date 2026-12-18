@@ -1603,6 +1603,7 @@ def visualize_attribution(
     manifest_path = destination / "attribution_manifest.json"
     manifest: Dict[str, Any] = {
         "checkpoint": str(checkpoint_path),
+        "magnification": data_config.get("magnification"),
         "class_folders": class_folders,
         "bag_level": str(bundle["bag_level"]),
         "samples": list(settings["samples"]),

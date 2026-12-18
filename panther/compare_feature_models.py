@@ -20,6 +20,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import torch
 import yaml
 
+from feature_extraction.scales import check_magnification, normalize_magnification
+
 from .config_loader import load_config
 from .evaluate_panther import run_evaluation
 from .panther_model import OUTPUT_TYPES
@@ -193,6 +195,7 @@ def reuse_signature(config: Mapping[str, Any]) -> Dict[str, Any]:
     model = dict(_section(config, "model"))
     model.pop("output_type", None)
     return {
+        "magnification": normalize_magnification(config.get("magnification")),
         "random_seed": int(config["random_seed"]),
         "train_ratio": float(config["train_ratio"]),
         "val_ratio": float(config["val_ratio"]),
@@ -314,7 +317,10 @@ def run_matches_grid_cell(
         return False
     if any(output_type not in run_output_types for output_type in output_types):
         return False
-    if reuse_signature(resolved) != dict(expected_signature):
+    try:
+        if reuse_signature(resolved) != dict(expected_signature):
+            return False
+    except (KeyError, TypeError, ValueError):
         return False
     missing_caches = [
         path for path in component_embedding_paths(run_dir).values() if not path.is_file()
@@ -332,6 +338,13 @@ def run_matches_grid_cell(
         return False
     if checkpoint.get("model_schema") != MODEL_SCHEMA:
         return False
+    checkpoint_config = checkpoint.get("config", {})
+    if not isinstance(checkpoint_config, Mapping):
+        return False
+    try:
+        check_magnification(resolved, checkpoint_config)
+    except ValueError:
+        return False
     models = checkpoint.get("models")
     if not isinstance(models, Mapping):
         return False
@@ -342,6 +355,7 @@ def has_complete_evaluation(
     run_dir: Path,
     output_types: Sequence[str],
     splits: Sequence[str] = REQUIRED_SPLITS,
+    magnification: int | str | None = None,
 ) -> bool:
     """Return whether every requested head has val/test slide metrics on disk.
 
@@ -349,6 +363,7 @@ def has_complete_evaluation(
         run_dir (Path): PANTHER run directory.
         output_types (Sequence[str]): Representation heads that must be scored.
         splits (Sequence[str]): Split names required under ``slide/<split>``.
+        magnification: Expected extraction scale of the saved metrics.
 
     Returns:
         bool: ``True`` when the combined evaluation manifest is complete.
@@ -360,6 +375,12 @@ def has_complete_evaluation(
         with manifest_path.open("r", encoding="utf-8") as handle:
             manifest = json.load(handle)
     except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(manifest, Mapping):
+        return False
+    try:
+        check_magnification({"magnification": magnification}, manifest)
+    except ValueError:
         return False
     results = manifest.get("results")
     if not isinstance(results, Mapping):
@@ -441,6 +462,7 @@ def rows_from_evaluation_manifest(
         resolved = json.load(handle)
     with manifest_path.open("r", encoding="utf-8") as handle:
         manifest = json.load(handle)
+    check_magnification(resolved, manifest)
     extractor = str(resolved["feature_model"])
     num_prototypes = int(resolved["prototype"]["num_prototypes"])
     input_dim = int(resolved["input_dim"])
@@ -618,6 +640,7 @@ def run_feature_model_comparison(
     reference_config = load_config(str(base_path))
     output_types = configured_output_types(reference_config)
     expected_signature = reuse_signature(reference_config)
+    magnification = reference_config["magnification"]
     results_root = Path(str(reference_config["panther_results_root"]))
     grid = experiment_grid(feature_models, num_prototypes)
     sweep_dir = results_root / "_sweep_configs"
@@ -668,10 +691,10 @@ def run_feature_model_comparison(
                     run_dir=run_dir,
                 )
                 reused = False
-            if not has_complete_evaluation(run_dir, output_types):
+            if not has_complete_evaluation(run_dir, output_types, magnification=magnification):
                 print(f"Evaluating run {run_dir.name}")
                 run_evaluation(str(yaml_path))
-            if not has_complete_evaluation(run_dir, output_types):
+            if not has_complete_evaluation(run_dir, output_types, magnification=magnification):
                 raise FileNotFoundError(
                     f"Incomplete evaluation artifacts in {run_dir}."
                 )
@@ -713,6 +736,7 @@ def run_feature_model_comparison(
         write_comparison_markdown(rows, markdown_path, generated_on, len(grid))
     registry = {
         "generated_on": generated_on,
+        "magnification": magnification,
         "model_schema": MODEL_SCHEMA,
         "feature_models": list(feature_models),
         "num_prototypes": [int(value) for value in num_prototypes],

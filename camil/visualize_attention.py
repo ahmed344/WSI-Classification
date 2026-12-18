@@ -33,6 +33,7 @@ from camil.dataset import create_bag_dataset
 from camil.model import MODEL_SCHEMA, create_model
 from camil.runtime import create_loader, resolve_device, split_manifest
 from feature_extraction.geometry import resolve_geometry
+from feature_extraction.scales import check_magnification
 from feature_extraction.heatmap import configure_spatial_axis, draw_tissue_thumbnail
 
 
@@ -346,6 +347,7 @@ def visualize_checkpoint(config_path: str | None = None, checkpoint_path: str | 
     if payload.get("model_schema") != MODEL_SCHEMA:
         raise ValueError(f"Checkpoint is not a {MODEL_SCHEMA} model: {path}")
     config = dict(payload["config"])
+    check_magnification(runtime, config)
     classes = payload["class_folders"]
     if len(classes) != config["num_classes"] or len(set(classes)) != len(classes):
         raise ValueError("Checkpoint class mapping does not match its model configuration.")
@@ -405,6 +407,7 @@ def visualize_checkpoint(config_path: str | None = None, checkpoint_path: str | 
                         future.result()
                     pending.clear()
                 summary = {"checkpoint": str(path), "checkpoint_epoch": payload["epoch"],
+                           "magnification": config.get("magnification"),
                            "split": split, "bag_level": config["bag_level"],
                            "class_folders": classes, "visualization": settings,
                            "num_bags": len(dataset), "results": records}

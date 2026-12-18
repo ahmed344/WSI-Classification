@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, TypedDict
@@ -13,6 +14,11 @@ import torch
 import torch.nn.functional as F
 from sklearn.model_selection import train_test_split
 from torch.utils.data import Dataset
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from feature_extraction.scales import paired_tiles
 
 
 SPLITS = ("train", "val", "test")
@@ -437,7 +443,7 @@ def _discover_tissues(
         ):
             for feature_path in sorted(slide_path.glob(f"*{suffix}")):
                 tissue_name = feature_path.name[: -len(suffix)]
-                tiles_path = slide_path / f"{tissue_name}_tiles.csv"
+                tiles_path = paired_tiles(feature_path, suffix)
                 if tiles_path.is_file():
                     records.append(
                         {

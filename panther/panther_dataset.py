@@ -15,6 +15,8 @@ import torch.nn.functional as F
 from sklearn.model_selection import train_test_split
 from torch.utils.data import Dataset
 
+from feature_extraction.scales import normalize_magnification, paired_tiles, scaled_suffix
+
 
 SPLITS = ("train", "val", "test")
 BAG_LEVELS = ("tissue", "slide")
@@ -47,6 +49,7 @@ class PantherBagDataset(Dataset):
         tile_sampling: str = "random",
         random_seed: int = 42,
         bag_level: str = "slide",
+        magnification: int | str | None = None,
     ) -> None:
         if bag_level not in BAG_LEVELS:
             raise ValueError(
@@ -59,6 +62,7 @@ class PantherBagDataset(Dataset):
         self.tile_sampling = tile_sampling
         self.random_seed = int(random_seed)
         self.bag_level = bag_level
+        self.magnification = normalize_magnification(magnification)
 
     def __len__(self) -> int:
         return len(self.records)
@@ -119,7 +123,7 @@ def build_datasets(
         )
     classes, discovered = discover_slide_records(
         Path(str(config["data_root"])),
-        str(config["feature_file_suffix"]),
+        scaled_suffix(str(config["feature_file_suffix"]), config.get("magnification")),
         class_folders if class_folders is not None else config.get("class_folders"),
     )
     labels = [int(record["label"]) for record in discovered]
@@ -158,6 +162,7 @@ def build_datasets(
 
     common = {
         "input_dim": int(config["input_dim"]),
+        "magnification": config.get("magnification"),
         "feature_normalization": str(config["feature_normalization"]),
         "max_tiles_per_slide": config.get("max_tiles_per_slide"),
         "tile_sampling": str(config["tile_sampling"]),
@@ -205,7 +210,7 @@ def discover_slide_records(
             tissues: List[TissueRecord] = []
             for feature_path in sorted(slide_path.glob(f"*{feature_suffix}")):
                 tissue_name = feature_path.name[: -len(feature_suffix)]
-                tiles_path = slide_path / f"{tissue_name}_tiles.csv"
+                tiles_path = paired_tiles(feature_path, feature_suffix)
                 # Requiring the coordinate file matches CLAM's bag discovery contract.
                 if tiles_path.is_file():
                     tissues.append(
@@ -228,7 +233,7 @@ def discover_slide_records(
                 )
     if not records:
         raise ValueError(
-            f"No '*{feature_suffix}' and matching '*_tiles.csv' pairs found in {root}."
+            f"No '*{feature_suffix}' files with matching tile coordinates found in {root}."
         )
     return classes, records
 

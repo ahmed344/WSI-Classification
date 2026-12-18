@@ -42,6 +42,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from feature_extraction.geometry import resolve_geometry
+from feature_extraction.scales import check_magnification
 from panther.config_loader import load_config, resolve_evaluation_run
 from panther.panther_dataset import (
     PantherSlideDataset,
@@ -762,6 +763,7 @@ def run_visualization(
     class_names = checkpoint.get("class_folders")
     if not isinstance(checkpoint_config, Mapping) or not isinstance(class_names, list):
         raise ValueError("Checkpoint is missing its exact config or ordered classes.")
+    check_magnification(runtime_config, checkpoint_config)
 
     saved_classes, assignments = load_split_manifest(run_dir / "split_manifest.json")
     if saved_classes != class_names:
@@ -790,6 +792,7 @@ def run_visualization(
     seed_everything(int(checkpoint_config["random_seed"]))
     device = resolve_device(runtime_config)
     prototypes, prototype_metadata = load_prototypes(run_dir / "prototypes.pkl")
+    check_magnification(checkpoint_config, prototype_metadata)
     output_type = resolve_checkpoint_output_type(checkpoint)
     panther = create_panther(
         prototypes, checkpoint_config, output_type=output_type
@@ -833,6 +836,7 @@ def run_visualization(
         "run_id": run_dir.name,
         "run_dir": str(run_dir),
         "checkpoint": str(checkpoint_path),
+        "magnification": checkpoint_config.get("magnification"),
         "output_type": output_type,
         "prototypes": str(run_dir / "prototypes.pkl"),
         "prototype_metadata": prototype_metadata,

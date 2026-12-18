@@ -16,12 +16,18 @@ import numpy as np
 import yaml
 from scipy import stats
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from feature_extraction.scales import normalize_magnification, scale_tag
+
 
 REPO_ROOT = Path("/workspaces/WSI-Classification")
 SOURCE_CONFIG = REPO_ROOT / "logistic_regression" / "config.yml"
-STUDY_DIR = (
+LEGACY_STUDY_DIR = (
     REPO_ROOT / "data" / "HE-MYO" / "Results" / "logistic_regression" / "seed_repeats_n20"
 )
+STUDY_DIR = LEGACY_STUDY_DIR
 SEEDS = list(range(42, 62))
 METRIC_KEYS = ("val_tissue", "val_slide", "test_tissue", "test_slide")
 REQUIRED_EVALUATION_FILES = (
@@ -171,9 +177,13 @@ def initialize_study() -> Dict[str, Any]:
     Returns:
         Dict[str, Any]: Study base configuration mapping.
     """
+    global STUDY_DIR
+    source = load_yaml(SOURCE_CONFIG)
+    target = normalize_magnification(source.get("magnification"))
+    tag = f"_{scale_tag(target)}" if target is not None else ""
+    STUDY_DIR = LEGACY_STUDY_DIR.with_name(f"{LEGACY_STUDY_DIR.name}{tag}")
     STUDY_DIR.mkdir(parents=True, exist_ok=True)
     shutil.copy2(SOURCE_CONFIG, STUDY_DIR / "source_config.yml")
-    source = load_yaml(SOURCE_CONFIG)
     base = study_base_config(source)
     dump_yaml(STUDY_DIR / "base_config.yml", base)
     manifest = {
@@ -183,6 +193,7 @@ def initialize_study() -> Dict[str, Any]:
         "base_seed": SEEDS[0],
         "source_config": str(SOURCE_CONFIG),
         "feature_model": source["feature_model"],
+        "magnification": target,
         "bag_level": source["bag_level"],
         "selection_metric": source["selection_metric"],
         "pooling_statistics": list(source["pooling_statistics"]),

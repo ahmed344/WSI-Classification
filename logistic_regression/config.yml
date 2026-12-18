@@ -5,6 +5,7 @@ checkpoint_dir: "checkpoints"  # Fallback directory used when paths.model is exp
 output_dir: "/workspaces/WSI-Classification/data/HE-MYO/Results"  # Root under which logistic_regression dated runs are stored
 
 feature_model: "uni2h"  # Active feature extractor used to resolve file suffix and tensor width
+magnification: 20  # 5, 10, 20, 40, native, or null for legacy unsuffixed files
 feature_model_suffixes:  # Feature extractor names mapped to on-disk tensor suffixes
   default: "_features.pt"  # Default feature tensor filename suffix
   hoptimus: "_features_hoptimus.pt"  # H-Optimus feature tensor filename suffix
@@ -51,7 +52,7 @@ evaluation:  # Standalone evaluation controls
 
 visualization:  # Settings controlling L1 attribution heatmap generation
   samples: ["test"]  # Split names to render; nonempty unique list; options: train, val, test
-  tile_size: 448  # Positive tile width and height in level-zero source-image pixels
+  tile_size: 448  # Fallback for legacy files. Tagged tiles supply their level-zero size.
   dpi: 150  # Positive output DPI; use 300 for publication-scale heatmaps
   render_workers: 8  # Positive parallel figure processes; raise toward CPU count if memory permits
   thumbnail_size: 1024  # Positive maximum original-tissue thumbnail width and height

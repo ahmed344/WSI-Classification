@@ -33,7 +33,7 @@ flowchart TB
 ## Key Capabilities
 
 - **WSI preprocessing:** segment tissue regions and export pyramidal OME-TIFF crops.
-- **Feature extraction** produces calibrated native-20× embeddings for H-Optimus, UNI2-h and GenBio.
+- **Feature extraction** produces calibrated multiscale embeddings for H-Optimus, UNI2-h and GenBio.
 - **MIL classification:** train CLAM-MB on variable-length tissue bags with attention and clustering regularization.
 - **Evaluation outputs:** confusion matrix, classification report, and prediction artifacts.
 - **Interpretability:** visualize class-branch and averaged attention maps over tissue regions.
@@ -63,107 +63,120 @@ conda activate wsi-env
 If you use the devcontainer, dependencies are defined in:
 `.devcontainer/Dockerfile` and `.devcontainer/requirements.txt`.
 
-### 2) Check calibration
+### 2) Select an effective magnification
 
-Run the following commands at the repository root in the Dev Container.
-The existing `data/HE-MYO/Processed/<class>/<slide>/*.ome.tiff` crops preserve
-level-zero pixels. Keep these crops in place. The first run needs the HDD at
-`data/HDD/Data/HE-MYO/Raw/`. Each slide folder must match exactly one NDPI
-filename stem, including any spaces. The dry run validates every crop without
-writing files, loading model weights or running inference.
+Run from the repository root in the Dev Container. The extractors read the
+existing `data/HE-MYO/Processed/<class>/<slide>/` crops and `*_tiles.csv`
+selections in place. Keep both files together. No additional segmentation or
+tissue selection is needed.
 
 ```bash
-python segmentation/create_tiles.py --dry-run --refresh-calibration
+# Check calibration and estimate storage without writing files or loading weights
+python feature_extraction/inference_uni2h.py --magnification 20 --dry-run
+
+# Extract one scale per command. With no flag the default is 20×.
+python feature_extraction/inference_uni2h.py --magnification 20
+python feature_extraction/inference.py --magnification 10
+python feature_extraction/inference_genbio.py --magnification 5
 ```
 
-| Original objective | Expected native µm/px | Level-zero read and stride | Model input |
-|---|---:|---:|---:|
-| 20× | 0.46 | 224 × 224 | 224 × 224 unchanged |
-| 40× | 0.23 | 448 × 448 | 224 × 224 after resizing |
+| `--magnification` | Read width at native 20× | Read width at native 40× |
+|---|---:|---:|
+| `5` | 896 px | 1,792 px |
+| `10` | 448 px | 896 px |
+| `20` | 224 px | 448 px |
+| `40` | Skip and report slide | 224 px |
+| `native` | 224 px | 224 px |
 
-Both footprints span about 103 µm per side. These thresholds are specific to
-the HE-MYO scanners. The resolver checks both axes, requires NDPI pixel spacing
-within 5% of the expected value and accepts up to 0.5% disagreement with OME
-spacing. Missing OME values use the original header. Unsupported, missing or
-ambiguous scans and conflicting calibration stop extraction before inference.
+All models receive 224 × 224 pixels. The native read width is 224 times the
+scanner objective divided by the requested magnification. Larger windows
+are downsampled once. A fixed target gives similar physical fields of view
+on both scanners. `native` deliberately retains the original 20× or 40×
+resolution of each slide. The extractor never upscales.
 
-### 3) Generate corrected grids and features
+The first extraction matches each slide folder exactly, including spaces, to
+one original NDPI under `data/HDD/Data/HE-MYO/Raw/`. Both OME pixel spacings
+are checked against the scan. A missing OME value comes from the NDPI header.
+Ambiguity, conflicting calibration or unsupported native resolution stop the
+run. The first non-dry run caches verified scan headers in
+`Processed/.calibration.json`. Use `--refresh-calibration` after changing the
+originals. The crop calibration is checked on every run.
 
-Each encoder creates its own missing grids and QC previews, so the standalone
-tiling command is optional. Run the desired encoder commands sequentially.
+### 3) Reuse selections and resume extraction
+
+The original 448-pixel selections bound the eligible area. The code reuses
+complete 448-pixel windows in CSV order. For 224-pixel windows it subdivides
+each selected region and retains complete children with at least 25% of
+pixels passing the existing HSV tissue mask. For 896 or 1,792 pixels it
+merges complete 2 × 2 or 4 × 4 groups. It chooses the non-overlapping grid
+alignment with the most valid groups, breaking ties by the smallest vertical
+then horizontal offset. Gaps remain excluded. Empty crops are reported and
+get no tensor.
+
+Every encoder uses the same derived grid for a given target. To create or
+inspect grids before inference, run the optional tiling command. Its dry run
+estimates float32 tensor storage for all three encoders. Estimates for new
+224-pixel grids are upper bounds before HSV filtering. Allow additional room
+for QC, metadata and file headers.
 
 ```bash
-python segmentation/create_tiles.py
-python feature_extraction/inference.py
-python feature_extraction/inference_uni2h.py
-python feature_extraction/inference_genbio.py
+python segmentation/create_tiles.py --magnification 40 --dry-run
+python segmentation/create_tiles.py --magnification native
 ```
 
-H-Optimus uses `models/H-Optimus-0.pth`. UNI2-h uses `models/uni2-h.pth`
-when present, otherwise the existing Hugging Face model. GenBio uses the
-Hugging Face `genbio-ai/genbio-pathfm` loader with its remote model code enabled.
-Model downloads require access to the relevant repositories.
-
-All commands accept `--input-root`, `--raw-root`, `--output-root`, `--qc-root`
-and repeatable `--crop 'Class/Slide/name.ome.tiff'` selections. Give a pilot
-its own output and QC roots. Encoder runs also accept `--batch-size` and
-`--num-workers`. A successful non-dry preflight caches verified headers by
-slide and raw root in the output directory. Use `--refresh-calibration`
-after changing the originals. The OME crop is checked on every run.
+The following files can coexist in the same slide folder.
 
 ```text
-data/HE-MYO/Processed_v2/<class>/<slide>/
-  tissue_001.ome.tiff              # relative link to the original crop
-  tissue_001_tiles.csv             # id,x,y in row-major order
-  tissue_001_tiles.json            # calibration, window and CSV checksum
-  tissue_001_features_uni2h.pt     # one feature row per CSV row
-  tissue_001_features_uni2h.json   # model, grid and tensor checksums
+tissue_001.ome.tiff                  # original crop
+tissue_001_tiles.csv                 # original 448-pixel selections
+tissue_001_tiles_10x.csv             # derived centers in level-zero pixels
+tissue_001_tiles_10x.json            # calibration, window and selection checksums
+tissue_001_features_uni2h_10x.pt     # one row per derived center
+tissue_001_features_uni2h_10x.json   # model, target, grid and tensor checksums
+tissue_001_features_uni2h_20x.pt
+tissue_001_features_uni2h_native.pt
 ```
 
-The CSV stores centers in level-zero crop pixels. The mask and encoder read
-the same complete square starting at `(x - side/2, y - side/2)`. Right and
-bottom remainders are excluded. The HSV mask keeps windows with at least
-25% accepted pixels. Inspect actual tile outlines under
-`data/HE-MYO/Quality_controls/create_tiles_v2/<class>/<slide>/`.
+Each center is read from `(x - side/2, y - side/2)`. Inspect the outlines in
+`data/HE-MYO/Quality_controls/create_tiles/<scale>/<class>/<slide>/`.
+Rerun the same command after interruption. The extractor checks the original
+selection, calibration, derived coordinates, row order and tensor integrity.
+Investigate stale files before regenerating affected scale-specific outputs.
+Never rename an old tensor to match a new scale.
 
-Rerun the same command after interruption. The extractor checks the crop,
-grid, row order, feature dimensions and checksums before skipping a tensor.
-If validation fails, investigate the reported crop or choose a fresh output
-directory. Keep each CSV, metadata file and tensor together. The original
-`Processed` tree remains unchanged.
+Use `--processed-root` (alias `--input-root`) for another working dataset,
+`--raw-root` for the NDPI collection and `--qc-root` for previews. To select a
+subset, repeat `--crop 'Class/Slide/name.ome.tiff'`. Encoder commands accept
+`--batch-size` and `--num-workers`. H-Optimus uses `models/H-Optimus-0.pth`.
+UNI2-h uses `models/uni2-h.pth` when available, otherwise Hugging Face.
+GenBio loads `genbio-ai/genbio-pathfm` with its remote model code enabled.
 
 ### 4) Train and visualize
 
-The existing model configs still point to the original dataset. After a
-complete extraction for your selected encoder, set `data_root` in the
-corresponding config to the new tree and match `feature_model` to
-`hoptimus`, `uni2h` or `genbio`. For example, copy `clam/config.yml` to
-`clam/config_v2.yml` and update these keys.
+After completing an extraction, choose the matching pair of settings in
+the CLAM, CAMIL, logistic regression, DG-SSM-MIL or PANTHER configuration.
 
 ```yaml
-data_root: ../data/HE-MYO/Processed_v2
-output_dir: ../data/HE-MYO/Results_v2
 feature_model: uni2h
+magnification: 20
 ```
 
-Use the new config for training and the resulting checkpoint for evaluation
-and heatmaps. Old checkpoints can retain their original data paths. Avoid
-training on a partial run because datasets discover bags from saved tensors.
+Leave `data_root` pointed at `Processed`. Use the same magnification for
+training, evaluation and visualization. Each classifier selects one exact
+feature suffix and its matching grid. Heatmaps use each crop's native read
+width from the grid JSON. Check the reported cohort when comparing scales,
+especially 40× and 5×. Avoid training on a partially extracted dataset.
 
 ```bash
-python -c 'from clam.train import train; train("clam/config_v2.yml")'
-python -c 'from clam.evaluate import evaluate_checkpoint; evaluate_checkpoint("clam/config_v2.yml")'
-python -m clam.visualize_attention --config clam/config_v2.yml
+python -m clam.train --config clam/config.yml
+python -m clam.evaluate --config clam/config.yml
+python -m clam.visualize_attention --config clam/config.yml
 ```
 
-CLAM, CAMIL, logistic regression, DG-SSM-MIL and PANTHER read the native
-window size from each crop's `*_tiles.json`. The configured visualization
-tile size applies to legacy files only. For historical 448-pixel reads
-that used CSV coordinates as upper-left corners, add `--legacy-tile-offset`
-to the visualization command. This moves the displayed and exported centers
-224 pixels right and down while leaving source CSVs and model inputs intact.
-This option is rejected for corrected grids. It cannot change the tissue
-content or magnification of historical embeddings.
+A different checkpoint magnification raises an error. For historical untagged
+features and checkpoints, use `magnification: null` with the matching legacy
+dataset. The optional visualization flag `--legacy-tile-offset` accounts for
+the old upper-left reads. Never apply it to a new centered grid.
 
 ### CAMIL
 
@@ -214,8 +227,8 @@ devcontainer supplies the required CUDA-compatible PyTorch Geometric,
 
 Typical generated artifacts include:
 
-- `*_features_<model>.pt` - per-tile feature embeddings per tissue
-- `*_tiles.csv` - tile center coordinates
+- `*_features_<model>_<scale>.pt` - per-tile feature embeddings per tissue
+- `*_tiles_<scale>.csv` - derived tile center coordinates
 - `checkpoints/best_model.pth` - best training checkpoint
 - evaluation reports and confusion matrices under the configured results directory
 - attention heatmaps under the configured visualization output directory

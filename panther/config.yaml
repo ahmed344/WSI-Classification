@@ -16,6 +16,7 @@ output_dir: "/workspaces/WSI-Classification/data/HE-MYO/Results"
 
 # Feature file selection. feature_model chooses one entry from each mapping.
 feature_model: "uni2h"
+magnification: 20  # 5, 10, 20, 40, native, or null for untagged legacy features
 feature_model_suffixes:
   default: "_features.pt"
   hoptimus: "_features_hoptimus.pt"
@@ -121,7 +122,8 @@ runtime:
   num_workers: 4
   pin_memory: true
 
-# Leave these null for dated runs under output_dir/panther/. During evaluation,
+# Leave these null for dated runs under output_dir/panther/<scale>/.
+# Untagged runs use output_dir/panther/. During evaluation,
 # null paths resolve to the newest completed run. Set run_dir to reproduce one run.
 paths:
   run_dir: null

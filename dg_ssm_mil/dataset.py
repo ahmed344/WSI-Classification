@@ -4,6 +4,7 @@ Dataset utilities for DG-SSM-MIL tissue-level training.
 from collections import defaultdict
 import hashlib
 import os
+from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -11,6 +12,9 @@ import pandas as pd
 import torch
 from sklearn.model_selection import train_test_split
 from torch.utils.data import Dataset
+
+from feature_extraction.scales import paired_tiles
+
 
 class _LegacyDGSSMMILTissueDataset(Dataset):
     """
@@ -116,7 +120,7 @@ class _LegacyDGSSMMILTissueDataset(Dataset):
                         continue
                     tissue_name = item[: -len(self.feature_file_suffix)]
                     feature_path = os.path.join(slide_path, item)
-                    tiles_path = os.path.join(slide_path, f"{tissue_name}_tiles.csv")
+                    tiles_path = str(paired_tiles(Path(feature_path), self.feature_file_suffix))
                     if not os.path.exists(tiles_path):
                         continue
                     tissues.append(
@@ -546,7 +550,8 @@ def _discover_tissue_records(
                 if not filename.endswith(feature_file_suffix):
                     continue
                 tissue_name = filename[: -len(feature_file_suffix)]
-                tiles_path = os.path.join(slide_path, f"{tissue_name}_tiles.csv")
+                feature_path = Path(slide_path) / filename
+                tiles_path = str(paired_tiles(feature_path, feature_file_suffix))
                 if not os.path.isfile(tiles_path):
                     continue
                 records.append(
@@ -556,7 +561,7 @@ def _discover_tissue_records(
                         "slide_name": slide_name,
                         "slide_key": f"{class_name}/{slide_name}",
                         "tissue_name": tissue_name,
-                        "feature_path": os.path.join(slide_path, filename),
+                        "feature_path": str(feature_path),
                         "tiles_path": tiles_path,
                     }
                 )

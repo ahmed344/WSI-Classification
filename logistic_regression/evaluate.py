@@ -62,6 +62,8 @@ except ImportError:
         seed_everything,
     )
 
+from feature_extraction.scales import check_magnification
+
 
 def resolve_checkpoint_pooling_statistics(loaded: Mapping[str, Any]) -> List[str]:
     """Resolve pooling statistics from a v3 bundle or a v2 default.
@@ -206,6 +208,7 @@ def evaluation_data_config(
     Returns:
         Dict[str, Any]: Evaluation configuration preserving checkpoint data choices.
     """
+    check_magnification(runtime_config, checkpoint_config)
     resolved = dict(checkpoint_config)
     resolved["data_root"] = str(runtime_config["data_root"])
     for key in ("batch_size", "num_workers", "prefetch_factor"):
@@ -567,6 +570,7 @@ def evaluate_checkpoint(
         "model_schema": MODEL_SCHEMA,
         "class_folders": class_folders,
         "primary_bag_level": str(bundle["bag_level"]),
+        "magnification": data_config.get("magnification"),
         "evaluated_levels": levels,
         "evaluated_splits": splits,
         "data_root": str(data_config["data_root"]),

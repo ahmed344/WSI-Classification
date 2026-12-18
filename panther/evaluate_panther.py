@@ -15,6 +15,8 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
+from feature_extraction.scales import check_magnification
+
 from .config_loader import load_config, resolve_evaluation_run
 from .metrics import classification_metrics
 from .panther_dataset import build_datasets, class_counts, load_split_manifest
@@ -153,6 +155,7 @@ def run_evaluation(config_path: str | None = None) -> Dict[str, Any]:
     class_names = checkpoint.get("class_folders")
     if not isinstance(checkpoint_config, Mapping) or not isinstance(class_names, list):
         raise ValueError("Checkpoint is missing its exact config or ordered classes.")
+    check_magnification(runtime_config, checkpoint_config)
     manifest_path = run_dir / "split_manifest.json"
     saved_classes, assignments = load_split_manifest(manifest_path)
     if saved_classes != class_names:
@@ -202,6 +205,7 @@ def run_evaluation(config_path: str | None = None) -> Dict[str, Any]:
     for level, level_embeddings in component_embeddings.items():
         for component, embeddings in level_embeddings.items():
             for split, dataset in datasets_by_level[level].items():
+                check_magnification(checkpoint_config, embeddings[split])
                 expected_keys = [
                     (
                         f"{record['slide_key']}/{record['tissues'][0]['tissue_name']}"
@@ -240,6 +244,7 @@ def run_evaluation(config_path: str | None = None) -> Dict[str, Any]:
         model_payload = models[output_type]
         if not isinstance(model_payload, Mapping):
             raise ValueError(f"Invalid model payload for output_type={output_type}.")
+        check_magnification(checkpoint_config, model_payload)
         training_details = model_payload.get("training_details")
         if not isinstance(training_details, Mapping):
             raise ValueError(f"Missing training details for output_type={output_type}.")
@@ -296,6 +301,7 @@ def run_evaluation(config_path: str | None = None) -> Dict[str, Any]:
 
         type_manifest = {
             "checkpoint": str(checkpoint_path),
+            "magnification": checkpoint_config.get("magnification"),
             "model_schema": MODEL_SCHEMA,
             "class_folders": class_names,
             "bag_levels": requested_levels,
@@ -312,6 +318,7 @@ def run_evaluation(config_path: str | None = None) -> Dict[str, Any]:
 
     manifest = {
         "checkpoint": str(checkpoint_path),
+        "magnification": checkpoint_config.get("magnification"),
         "model_schema": MODEL_SCHEMA,
         "class_folders": class_names,
         "bag_levels": requested_levels,

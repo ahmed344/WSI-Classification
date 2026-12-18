@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import re
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, MutableMapping, Optional, Sequence
 
 import yaml
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from feature_extraction.scales import normalize_magnification, scaled_suffix
 
 
 _OPTIONS: Dict[str, Sequence[str]] = {
@@ -243,6 +249,7 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
         "slide_evaluation_batch_size", LOADER_BATCH_SIZE_DEFAULTS["slide"]
     )
     _validate_config(config)
+    config["magnification"] = normalize_magnification(config.get("magnification"))
     config["input_dim"] = resolve_input_dim(config)
     config["feature_file_suffix"] = resolve_feature_file_suffix(config)
     _resolve_paths(config, path.parent)
@@ -314,7 +321,7 @@ def resolve_feature_file_suffix(config: Mapping[str, Any]) -> str:
             f"Invalid suffix '{suffix}' for feature_model '{selected_model}'. "
             "Suffix must end with '.pt'."
         )
-    return suffix
+    return scaled_suffix(suffix, config.get("magnification"))
 
 
 def resolve_loader_batch_size(config: Mapping[str, Any], role: str) -> int:

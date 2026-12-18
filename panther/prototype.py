@@ -78,6 +78,7 @@ def fit_prototypes(
         "elapsed_seconds": float(time.time() - started),
         "random_seed": int(config["random_seed"]),
         "bag_level": dataset.bag_level,
+        "magnification": dataset.magnification,
         "feature_normalization": str(config["feature_normalization"]),
     }
     destination.parent.mkdir(parents=True, exist_ok=True)

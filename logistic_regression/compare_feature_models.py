@@ -2,9 +2,8 @@
 
 Each extractor × pooling-statistic combination is one training run. Models are
 trained on slide bags (all tissues of a slide concatenated) and evaluated at
-both slide (primary) and tissue (supplementary) levels. Results are written to
-``feature_model_comparison_slide.csv`` and ``feature_model_comparison_slide.md``
-so the existing tissue-level comparison tables are left unchanged.
+both slide (primary) and tissue (supplementary) levels. Scaled comparisons add
+their magnification to the CSV, Markdown, run registry, and sweep config paths.
 """
 
 from __future__ import annotations
@@ -31,6 +30,8 @@ except ImportError:
     from evaluate import evaluate_checkpoint
     from model import normalize_pooling_statistics, pooling_output_dim
     from train import MODEL_SCHEMA, train_logistic_regression
+
+from feature_extraction.scales import normalize_magnification, scale_tag
 
 
 DEFAULT_FEATURE_MODELS: Tuple[str, ...] = ("hoptimus", "uni2h", "genbio")
@@ -202,6 +203,7 @@ def reuse_signature(config: Mapping[str, Any]) -> Dict[str, Any]:
     if not isinstance(caps, Mapping):
         raise ValueError("max_tiles_per_bag must be a mapping.")
     return {
+        "magnification": normalize_magnification(config.get("magnification")),
         "random_seed": int(config["random_seed"]),
         "train_ratio": float(config["train_ratio"]),
         "val_ratio": float(config["val_ratio"]),
@@ -343,16 +345,19 @@ def run_matches_grid_cell(
         return False
     try:
         run_signature = reuse_signature(resolved)
+        if normalize_magnification(report.get("magnification")) != run_signature["magnification"]:
+            return False
     except (KeyError, TypeError, ValueError):
         return False
     return run_signature == dict(expected_signature)
 
 
-def has_complete_evaluation(run_dir: Path) -> bool:
+def has_complete_evaluation(run_dir: Path, magnification: int | str | None = None) -> bool:
     """Return whether slide and tissue val/test metrics exist on disk.
 
     Args:
         run_dir (Path): Logistic-regression run directory.
+        magnification: Requested feature scale, or None for a legacy comparison.
 
     Returns:
         bool: ``True`` when the evaluation manifest has the required splits.
@@ -364,6 +369,8 @@ def has_complete_evaluation(run_dir: Path) -> bool:
         with manifest_path.open("r", encoding="utf-8") as handle:
             manifest = json.load(handle)
     except (OSError, json.JSONDecodeError):
+        return False
+    if manifest.get("magnification") != magnification:
         return False
     results = manifest.get("results")
     if not isinstance(results, Mapping):
@@ -641,7 +648,9 @@ def run_feature_model_comparison(
     expected_signature = reuse_signature(reference_config)
     results_root = Path(str(reference_config["logistic_regression_results_root"]))
     grid = experiment_grid(feature_models, pooling_variants)
-    sweep_dir = results_root / "_sweep_configs_slide"
+    magnification = reference_config.get("magnification")
+    tag = f"_{scale_tag(magnification)}" if magnification is not None else ""
+    sweep_dir = results_root / f"_sweep_configs_slide{tag}"
     records: List[Dict[str, Any]] = []
     rows: List[Dict[str, Any]] = []
     errors: List[str] = []
@@ -673,7 +682,7 @@ def run_feature_model_comparison(
                 )
                 resolved = load_config(str(yaml_path))
                 write_resolved_config(matching, resolved)
-                if not has_complete_evaluation(matching):
+                if not has_complete_evaluation(matching, magnification):
                     print(f"Evaluating reused run {matching.name}")
                     run_evaluation_for_run(str(yaml_path), matching)
                 run_dir = matching
@@ -698,7 +707,7 @@ def run_feature_model_comparison(
                 write_resolved_config(run_dir, resolved)
                 run_evaluation_for_run(str(yaml_path), run_dir)
                 reused = False
-            if not has_complete_evaluation(run_dir):
+            if not has_complete_evaluation(run_dir, magnification):
                 raise FileNotFoundError(
                     f"Incomplete evaluation artifacts in {run_dir}."
                 )
@@ -730,14 +739,15 @@ def run_feature_model_comparison(
                 torch.cuda.empty_cache()
 
     generated_on = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d")
-    csv_path = results_root / f"{COMPARISON_STEM}.csv"
-    markdown_path = results_root / f"{COMPARISON_STEM}.md"
-    registry_path = results_root / f"{COMPARISON_STEM}_runs.json"
+    csv_path = results_root / f"{COMPARISON_STEM}{tag}.csv"
+    markdown_path = results_root / f"{COMPARISON_STEM}{tag}.md"
+    registry_path = results_root / f"{COMPARISON_STEM}{tag}_runs.json"
     if rows:
         write_comparison_csv(rows, csv_path)
         write_comparison_markdown(rows, markdown_path, generated_on, len(grid))
     registry = {
         "generated_on": generated_on,
+        "magnification": reference_config.get("magnification"),
         "model_schema": MODEL_SCHEMA,
         "bag_level": "slide",
         "feature_models": list(feature_models),

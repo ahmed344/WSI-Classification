@@ -34,6 +34,8 @@ except ImportError:
     from model import DGSSMMILModel  # type: ignore
     from train import _safe_multiclass_auc, create_datasets  # type: ignore
 
+from feature_extraction.scales import check_magnification
+
 sns.set_theme(style="white")
 
 
@@ -72,6 +74,7 @@ def parse_args() -> argparse.Namespace:
 def load_trained_model(
     checkpoint_path: str,
     device: torch.device,
+    runtime_config: Dict[str, Any] | None = None,
 ) -> Tuple[DGSSMMILModel, Dict[str, Any]]:
     """
     Load a trained DG-SSM-MIL model from checkpoint.
@@ -79,6 +82,7 @@ def load_trained_model(
     Args:
         checkpoint_path (str): Path to a checkpoint created by `train.py`.
         device (torch.device): Device where model weights should be loaded.
+        runtime_config: Requested features and magnification for this run.
 
     Returns:
         Tuple[DGSSMMILModel, Dict[str, Any]]: Loaded model and checkpoint dictionary.
@@ -86,6 +90,8 @@ def load_trained_model(
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
     if "config" not in checkpoint:
         raise KeyError("Checkpoint is missing required key 'config'.")
+    if runtime_config is not None:
+        check_magnification(runtime_config, checkpoint["config"])
     if "model_state_dict" not in checkpoint:
         raise KeyError("Checkpoint is missing required key 'model_state_dict'.")
 
@@ -224,6 +230,7 @@ def save_split_results(
     os.makedirs(output_dir, exist_ok=True)
     summary = {
         "level": "tissue",
+        "magnification": metrics.get("magnification"),
         "split": split,
         "accuracy": float(metrics["accuracy"]),
         "balanced_accuracy": float(metrics["balanced_accuracy"]),
@@ -328,6 +335,7 @@ def run_split_evaluation(
         num_workers=int(config.get("num_workers", 0)),
     )
     metrics = evaluate_split(model, dataloader, device, dataset.class_folders)
+    metrics["magnification"] = config.get("magnification")
     print_split_summary(metrics, split)
     save_split_results(metrics, dataset.class_folders, output_dir, split)
 
@@ -357,7 +365,7 @@ def main() -> None:
         f"Using feature model '{config['feature_model']}' "
         f"with suffix '{resolve_feature_file_suffix(config)}'"
     )
-    model, checkpoint = load_trained_model(checkpoint_path, device)
+    model, checkpoint = load_trained_model(checkpoint_path, device, config)
     checkpoint_config = checkpoint["config"]
     class_folders = checkpoint.get("class_folders")
     if not class_folders:

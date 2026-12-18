@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import copy
 import json
 import random
@@ -926,15 +927,10 @@ def train(config_path: Optional[str] = None) -> Dict[str, str]:
 
 
 def main() -> None:
-    """Run training with the default configuration.
-
-    Args:
-        None: This entry point takes no arguments.
-
-    Returns:
-        None: Training artifacts are written to configured paths.
-    """
-    artifacts = train()
+    """Train with the selected YAML or the CLAM default."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", help="Path to a CLAM YAML configuration.")
+    artifacts = train(parser.parse_args().config)
     print(json.dumps(artifacts, indent=2))
 
 

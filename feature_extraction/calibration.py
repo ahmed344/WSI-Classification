@@ -10,7 +10,7 @@ from xml.etree import ElementTree
 import openslide
 import tifffile
 
-from .geometry import INPUT_SIZE
+from .scales import window_size
 
 
 _CACHE_VERSION = 1
@@ -26,10 +26,9 @@ class Calibration:
     mpp_y: float
     source: str
 
-    @property
-    def tile_size(self) -> int:
-        """Return the read width giving a 224-pixel input at native 20×."""
-        return INPUT_SIZE * (self.magnification // 20)
+    def window(self, target: int | str) -> int:
+        """Return the native pixel width for the requested effective magnification."""
+        return window_size(self.magnification, target)
 
 
 def _validate_scan(scan: Calibration, name: str) -> None:

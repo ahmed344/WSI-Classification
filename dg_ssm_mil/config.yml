@@ -7,6 +7,7 @@ output_dir: "/workspaces/WSI-Classification/data/HE-MYO/Results/dg_ssm_mil"  # B
 
 # Feature source selection
 feature_model: "uni2h"  # Feature extractor to load; recommended values: hoptimus, uni2h, or genbio
+magnification: 20  # 5, 10, 20, 40, native, or null for untagged legacy features
 feature_model_suffixes:  # Maps each extractor name to its on-disk tensor suffix; edit only if filenames change
   default: "_features.pt"  # Generic legacy feature suffix
   hoptimus: "_features_hoptimus.pt"  # H-Optimus feature suffix

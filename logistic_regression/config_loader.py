@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, MutableMapping, Optional, Sequence
 
 import yaml
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from feature_extraction.scales import normalize_magnification, scaled_suffix
 
 try:
     from .model import normalize_pooling_statistics
@@ -223,6 +229,7 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
         raise ValueError(f"Configuration '{path}' must contain a YAML mapping.")
     config: Dict[str, Any] = dict(loaded)
     _validate_config(config)
+    config["magnification"] = normalize_magnification(config.get("magnification"))
     config["input_dim"] = resolve_input_dim(config)
     config["feature_file_suffix"] = resolve_feature_file_suffix(config)
     _resolve_paths(config, path.parent)
@@ -274,7 +281,7 @@ def resolve_feature_file_suffix(config: Mapping[str, Any]) -> str:
     suffix = str(suffixes[selected])
     if not suffix.endswith(".pt"):
         raise ValueError("Resolved feature suffix must end in '.pt'.")
-    return suffix
+    return scaled_suffix(suffix, config.get("magnification"))
 
 
 def _validate_config(config: MutableMapping[str, Any]) -> None:

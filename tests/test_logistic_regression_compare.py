@@ -37,6 +37,7 @@ def _signature() -> Dict[str, Any]:
         Dict[str, Any]: Signature matching ``reuse_signature`` output.
     """
     return {
+        "magnification": None,
         "random_seed": 42,
         "train_ratio": 0.8,
         "val_ratio": 0.1,
@@ -241,6 +242,10 @@ def test_reuse_signature_ignores_extractor_pooling_and_bag_level() -> None:
     first = _resolved_config("uni2h", ("mean",), 1536)
     second = _resolved_config("genbio", ("standard_deviation",), 4608)
     assert reuse_signature(first) == reuse_signature(second)
+    assert reuse_signature(first) != reuse_signature({**first, "magnification": 20})
+    assert reuse_signature({**first, "magnification": 20}) != reuse_signature(
+        {**first, "magnification": "native"}
+    )
     second["max_iter"] = 50
     assert reuse_signature(first) != reuse_signature(second)
 
@@ -280,6 +285,9 @@ def test_find_matching_run_ignores_tissue_level_directories(tmp_path: Path) -> N
     assert run_matches_grid_cell(older, "uni2h", ("mean",), _signature())
     assert not run_matches_grid_cell(tissue, "uni2h", ("mean",), _signature())
     assert has_complete_evaluation(newest)
+    scaled = {**_signature(), "magnification": 20}
+    assert find_matching_run(tmp_path, "uni2h", ("mean",), scaled) is None
+    assert not has_complete_evaluation(newest, 20)
 
 
 def test_comparison_row_and_tables_use_slide_filenames(tmp_path: Path) -> None:

@@ -1,4 +1,4 @@
-"""Model-specific loading and preprocessing for the shared native-20× grid."""
+"""Model-specific loading and preprocessing for the selected magnification."""
 
 from pathlib import Path
 
@@ -8,7 +8,7 @@ from torchvision import transforms
 
 from .artifacts import Crop
 from .dataset import WSI_tiles
-from .geometry import INPUT_SIZE
+from .scales import INPUT_SIZE
 
 
 NORMALIZATION = {
@@ -19,8 +19,8 @@ NORMALIZATION = {
 
 
 def preprocessing(model: str, tile_size: int) -> transforms.Compose:
-    """Keep 20× pixels intact, downsample 40× once, then normalize per model."""
-    if tile_size not in (INPUT_SIZE, 2 * INPUT_SIZE):
+    """Downsample larger calibrated fields once, then normalize per model."""
+    if tile_size not in (224, 448, 896, 1792):
         raise ValueError(f"Unsupported calibrated tile width: {tile_size}")
     mean, std = NORMALIZATION[model]
     steps = []
@@ -84,7 +84,7 @@ class Encoder:
     def extract(self, crop: Crop) -> torch.Tensor:
         """Return one CPU feature row per selected center."""
         dataset = WSI_tiles(
-            crop.link, crop.tiles, (crop.tile_size, crop.tile_size),
+            crop.source, crop.tiles, (crop.tile_size, crop.tile_size),
             preprocessing(self.name, crop.tile_size),
         )
         loader = DataLoader(

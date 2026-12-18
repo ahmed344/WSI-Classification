@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 from pathlib import Path
@@ -38,6 +39,8 @@ except ImportError:
         resolve_loader_batch_size,
     )
     from train import MODEL_SCHEMA, create_model, seed_everything, seed_worker
+
+from feature_extraction.scales import check_magnification
 
 
 def get_class_sample_counts(dataset: WSIBagDataset) -> Dict[str, int]:
@@ -484,6 +487,7 @@ def evaluate_checkpoint(
     class_folders = checkpoint.get("class_folders")
     if not isinstance(checkpoint_config, Mapping):
         raise ValueError("Checkpoint must contain a configuration mapping.")
+    check_magnification(runtime_config, checkpoint_config)
     if not isinstance(class_folders, list) or not all(
         isinstance(name, str) for name in class_folders
     ):
@@ -538,6 +542,7 @@ def evaluate_checkpoint(
                 "model_schema": MODEL_SCHEMA,
                 "class_folders": class_folders,
                 "primary_bag_level": primary_level,
+                "magnification": checkpoint_config.get("magnification"),
                 "results": results,
             },
             manifest_file,
@@ -547,15 +552,10 @@ def evaluate_checkpoint(
 
 
 def main() -> None:
-    """Evaluate the configured checkpoint.
-
-    Args:
-        None: This entry point takes no arguments.
-
-    Returns:
-        None: Evaluation artifacts are written to configured paths.
-    """
-    evaluate_checkpoint()
+    """Evaluate with the selected YAML or the CLAM default."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", help="Path to a CLAM YAML configuration.")
+    evaluate_checkpoint(parser.parse_args().config)
 
 
 if __name__ == "__main__":

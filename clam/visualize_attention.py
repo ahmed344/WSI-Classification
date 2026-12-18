@@ -22,6 +22,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from feature_extraction.geometry import resolve_geometry
+from feature_extraction.scales import check_magnification
 from feature_extraction.heatmap import (
     configure_spatial_axis,
     draw_tissue_thumbnail,
@@ -109,12 +110,14 @@ def create_model(config: Mapping[str, Any]) -> CLAMModel:
 def load_checkpoint_model(
     checkpoint_path: str,
     device: torch.device,
+    runtime_config: Mapping[str, Any] | None = None,
 ) -> Tuple[CLAMModel, Dict[str, Any], List[str], str]:
     """Load a canonical model and its complete data contract.
 
     Args:
         checkpoint_path (str): Path to a canonical CLAM checkpoint.
         device (torch.device): Device on which to materialize model parameters.
+        runtime_config: Launcher settings used to check the selected magnification.
 
     Returns:
         Tuple[CLAMModel, Dict[str, Any], List[str], str]: Loaded model, exact
@@ -144,6 +147,8 @@ def load_checkpoint_model(
     if not isinstance(loaded["config"], Mapping):
         raise TypeError("Checkpoint 'config' must be a mapping.")
     checkpoint_config = dict(loaded["config"])
+    if runtime_config is not None:
+        check_magnification(runtime_config, checkpoint_config)
     class_folders = [str(name) for name in loaded["class_folders"]]
     if len(class_folders) != int(checkpoint_config["num_classes"]):
         raise ValueError(
@@ -1407,7 +1412,7 @@ def main() -> None:
         )
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model, checkpoint_config, class_folders, bag_level = load_checkpoint_model(
-        str(checkpoint_path), device
+        str(checkpoint_path), device, launcher_config
     )
     visualization = checkpoint_config.get("visualization", {}) or {}
     if not isinstance(visualization, Mapping):
@@ -1477,6 +1482,8 @@ def main() -> None:
         legacy_tile_offset=args.legacy_tile_offset,
     )
     summary_path = Path(output_dir) / f"attention_summary_{split}.json"
+    for row in results:
+        row["magnification"] = checkpoint_config.get("magnification")
     with summary_path.open("w", encoding="utf-8") as summary_file:
         json.dump(results, summary_file, indent=2)
     print(

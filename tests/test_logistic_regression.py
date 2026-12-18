@@ -153,6 +153,7 @@ def write_config(
             "checkpoint_dir": str(tmp_path / "checkpoints"),
             "output_dir": str(tmp_path / "results"),
             "feature_model": "synthetic",
+            "magnification": None,
             "feature_model_suffixes": {"synthetic": FEATURE_SUFFIX},
             "feature_model_input_dims": {"synthetic": FEATURE_DIM},
             "num_classes": len(CLASS_NAMES),
@@ -210,7 +211,8 @@ def test_default_config_resolution_and_validation_errors(
     default = load_config()
     assert Path(default["data_root"]).is_absolute()
     assert default["input_dim"] == 1536
-    assert default["feature_file_suffix"] == "_features_uni2h.pt"
+    assert default["magnification"] == 20
+    assert default["feature_file_suffix"] == "_features_uni2h_20x.pt"
     assert default["pooling_statistics"] == ["mean", "standard_deviation"]
     assert default["visualization"]["samples"] == ["test"]
     assert Path(default["paths"]["checkpoint"]).is_absolute()

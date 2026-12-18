@@ -190,6 +190,7 @@ def aggregate_slide_embeddings(
                 )
         metadata = {
             "bag_level": bag_level,
+            "magnification": dataset.magnification,
             "bag_names": bag_names,
             "bag_keys": bag_keys,
             "labels": torch.tensor(labels, dtype=torch.long),
@@ -425,7 +426,11 @@ def train_classifier(
 
     final_state = copy.deepcopy(model.state_dict())
     torch.save(
-        {"model_state_dict": final_state, "epoch": int(settings["epochs"])},
+        {
+            "model_state_dict": final_state,
+            "epoch": int(settings["epochs"]),
+            "magnification": config.get("magnification"),
+        },
         model_dir / "final_model.pth",
     )
     assert best_state is not None
@@ -750,6 +755,7 @@ def run_training(config_path: str | None = None) -> Path:
         selected_checkpoint_path = model_dir / "best_model.pth"
         model_payload = {
             "model_state_dict": classifier.state_dict(),
+            "magnification": config["magnification"],
             "training_details": training_details,
             "output_type": output_type,
         }

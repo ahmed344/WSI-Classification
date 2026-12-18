@@ -53,7 +53,7 @@ def test_read_native_20x_and_convert_ome_units(paths, scan) -> None:
     resolver = CalibrationResolver(raw, cache, dry_run=True)
     result = resolver.resolve(crop)
     assert result == Calibration(20, 0.459707, 0.459728, "ome+ndpi")
-    assert result.tile_size == 224
+    assert result.window(20) == 224
     resolver.save()
     assert not cache.parent.exists()
     scan.assert_called_once_with(str(raw / "Scans" / "Example slide .NDPI"))
@@ -65,7 +65,7 @@ def test_40x_scan_used_for_missing_crop_metadata_and_reused_offline(paths, scan)
     _crop(crop)
     result = resolver.resolve(crop)
     assert result == Calibration(40, 0.229848, 0.229864, "ndpi")
-    assert result.tile_size == 448
+    assert result.window(20) == 448
     second = crop.with_name("10_10.ome.tiff")
     _crop(second, PhysicalSizeX=0.23, PhysicalSizeY=0.23)
     assert resolver.resolve(second).source == "ome+ndpi"
@@ -141,7 +141,7 @@ def test_reject_unknown_units_and_recover_corrupt_cache(paths, scan) -> None:
     resolver = CalibrationResolver(raw, cache, refresh=True)
     resolver.resolve(crop)
     resolver.save()
-    assert CalibrationResolver(raw, cache).resolve(crop).tile_size == 448
+    assert CalibrationResolver(raw, cache).resolve(crop).window(20) == 448
 
 
 def test_interrupted_cache_update_preserves_previous_snapshot(paths, scan, monkeypatch) -> None:
@@ -157,7 +157,7 @@ def test_interrupted_cache_update_preserves_previous_snapshot(paths, scan, monke
         "openslide.mpp-y": "0.46",
     })
     fresh = CalibrationResolver(raw, cache, refresh=True)
-    assert fresh.resolve(crop).tile_size == 224
+    assert fresh.resolve(crop).window(20) == 224
     with monkeypatch.context() as context:
         context.setattr(Path, "replace", Mock(side_effect=OSError("interrupted")))
         with pytest.raises(OSError, match="interrupted"):
@@ -165,4 +165,4 @@ def test_interrupted_cache_update_preserves_previous_snapshot(paths, scan, monke
     assert cache.read_bytes() == before
     assert list(cache.parent.iterdir()) == [cache]
     fresh.save()
-    assert CalibrationResolver(raw, cache).resolve(crop).tile_size == 224
+    assert CalibrationResolver(raw, cache).resolve(crop).window(20) == 224

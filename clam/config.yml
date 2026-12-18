@@ -8,6 +8,7 @@ output_dir: "/workspaces/WSI-Classification/data/HE-MYO/Results"  # Directory fo
 # Feature source selection
 # Choose which extracted feature set CLAM should load.
 feature_model: "uni2h"  # Active feature extractor name used to select feature files
+magnification: 20  # 5, 10, 20, 40, native, or null for legacy unsuffixed files
 feature_model_suffixes:  # Mapping from feature model names to filename suffixes
   default: "_features.pt"  # Suffix for the default feature set
   hoptimus: "_features_hoptimus.pt"  # Suffix for H-Optimus feature files
@@ -71,7 +72,7 @@ evaluation:  # Controls additional bag levels and optional splits during standal
 visualization:  # Settings controlling attention/diagnostic visualization outputs
   split: "test"  # Options: train, val, test
   max_slides: null  # null for all slides, or specify a number
-  tile_size: 448  # Pixel size used when rendering visualization tiles
+  tile_size: 448  # Fallback for legacy files. Tagged tiles supply their level-zero size.
   dpi: 150  # Positive output DPI; use 300 for publication-scale heatmaps
   render_workers: 8  # Parallel figure processes; raise toward CPU count if memory permits
 

@@ -8,6 +8,8 @@ from typing import Any, Dict, Mapping, MutableMapping, Optional, Sequence
 
 import yaml
 
+from feature_extraction.scales import normalize_magnification, scale_tag, scaled_suffix
+
 from .panther_dataset import BAG_LEVELS
 from .panther_model import OUTPUT_TYPES
 
@@ -33,8 +35,9 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     config["input_dim"] = _mapped_value(
         config, "feature_model_input_dims", int
     )
-    config["feature_file_suffix"] = _mapped_value(
-        config, "feature_model_suffixes", str
+    config["magnification"] = normalize_magnification(config.get("magnification"))
+    config["feature_file_suffix"] = scaled_suffix(
+        _mapped_value(config, "feature_model_suffixes", str), config["magnification"]
     )
     if int(config["input_dim"]) <= 0:
         raise ValueError("Selected feature input dimension must be positive.")
@@ -277,7 +280,10 @@ def _resolve_paths(config: Dict[str, Any], config_dir: Path) -> None:
     for key in ("data_root", "output_dir"):
         path = Path(str(config[key])).expanduser()
         config[key] = str((path if path.is_absolute() else config_dir / path).resolve())
-    config["panther_results_root"] = str(Path(config["output_dir"]) / "panther")
+    results_root = Path(config["output_dir"]) / "panther"
+    if config["magnification"] is not None:
+        results_root /= scale_tag(config["magnification"])
+    config["panther_results_root"] = str(results_root)
     raw = dict(config["paths"])
     explicit: Dict[str, bool] = {}
     for key in (

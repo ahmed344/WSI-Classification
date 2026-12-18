@@ -4,6 +4,7 @@ output_dir: "../data/HE-MYO/Results"  # New runs go into output_dir/camil/<times
 
 # Match these feature settings to CLAM/LR when comparing the same data.
 feature_model: "uni2h"
+magnification: 20  # 5, 10, 20, 40, native, or null for legacy unsuffixed files
 feature_model_suffixes:
   default: "_features.pt"
   hoptimus: "_features_hoptimus.pt"
@@ -102,7 +103,7 @@ visualization:
   # Binary CAMIL uses [0,z]: logit gives zero class-0 evidence; centered gives [-z/2,z/2].
   # Red raises the target score; blue lowers it. Evidence is not tile probability.
   # Sum of tile evidence + separate classifier bias reconstructs the target score.
-  tile_size: 448  # Tile width/height in the coordinate CSV's pixel units (CLAM/LR).
+  tile_size: 448  # Fallback for legacy files. Tagged tiles supply their level-zero size.
   thumbnail_size: 512  # Maximum tissue thumbnail width/height; missing images are allowed.
   dpi: 150  # PNG resolution; 300 for larger exports.
   render_workers: 1  # Independent rendering processes; increase if memory permits.

@@ -1,11 +1,17 @@
 """
 Configuration loading utilities for the independent DG-SSM-MIL workflow.
 """
+import os
+import sys
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple
-import os
 
 import yaml
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from feature_extraction.scales import normalize_magnification, scale_tag, scaled_suffix
 
 
 def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
@@ -28,9 +34,17 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     if not isinstance(config, dict):
         raise ValueError("DG-SSM-MIL config must contain a YAML mapping.")
 
+    config["magnification"] = normalize_magnification(config.get("magnification"))
     config["paths"] = config.get("paths", {}) or {}
-    checkpoint_dir = str(config.get("checkpoint_dir", "dg_ssm_mil/checkpoints"))
-    output_dir = str(config.get("output_dir", "dg_ssm_mil/results"))
+    checkpoint_dir = Path(config.get("checkpoint_dir", "dg_ssm_mil/checkpoints"))
+    output_dir = Path(config.get("output_dir", "dg_ssm_mil/results"))
+    # Repeat names are fixed. Separate generated paths while honoring explicit ones.
+    if config["magnification"] is not None:
+        tag = scale_tag(config["magnification"])
+        if checkpoint_dir.name != tag:
+            checkpoint_dir /= tag
+        if output_dir.name != tag:
+            output_dir /= tag
 
     if config["paths"].get("checkpoint") is None:
         config["paths"]["checkpoint"] = os.path.join(checkpoint_dir, "best_model.pth")
@@ -60,6 +74,7 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
         )
 
     config["input_dim"] = resolve_input_dim(config)
+    config["feature_file_suffix"] = resolve_feature_file_suffix(config)
     validate_config(config)
     return config
 
@@ -89,7 +104,7 @@ def resolve_feature_file_suffix(config: Mapping[str, Any]) -> str:
         raise ValueError(
             f"Invalid feature suffix '{suffix}' for model '{selected_model}'."
         )
-    return suffix
+    return scaled_suffix(suffix, config.get("magnification"))
 
 
 def resolve_input_dim(config: Mapping[str, Any]) -> int:

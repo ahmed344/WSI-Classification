@@ -330,6 +330,7 @@ def build_top_tile_rows(
     tile_indices: Optional[np.ndarray] = None,
     tile_size: int = 448,
     legacy_tile_offset: bool = False,
+    magnification: int | str | None = None,
 ) -> List[Dict[str, Any]]:
     """
     Build summary rows for high-attention tiles.
@@ -343,6 +344,7 @@ def build_top_tile_rows(
         tile_indices: CSV row indices of the retained tiles for this tissue.
         tile_size: Level-zero tile width used to render the heatmap.
         legacy_tile_offset: Whether the displayed centers include a half-tile offset.
+        magnification: Selected extraction scale, or None for untagged files.
 
     Returns:
         List[Dict[str, Any]]: Per-tile attention summary rows.
@@ -357,6 +359,7 @@ def build_top_tile_rows(
                 "tile_index": int(tile_indices[tile_idx] if tile_indices is not None else tile_idx),
                 "tile_size": tile_size,
                 "legacy_tile_offset": legacy_tile_offset,
+                "magnification": magnification,
                 "x": float(tile_coords[tile_idx, 0]),
                 "y": float(tile_coords[tile_idx, 1]),
                 "attention": float(attention[tile_idx]),
@@ -408,7 +411,7 @@ def generate_attention_heatmaps(
         List[Dict[str, Any]]: Per-tissue attention summary rows.
     """
     device = torch.device(resolve_device(config))
-    model, checkpoint = load_trained_model(checkpoint_path, device)
+    model, checkpoint = load_trained_model(checkpoint_path, device, config)
     class_folders = checkpoint.get("class_folders")
     if not class_folders:
         raise KeyError("Checkpoint is missing frozen 'class_folders'.")
@@ -519,6 +522,7 @@ def generate_attention_heatmaps(
                     tile_indices=tile_indices,
                     tile_size=geometry.tile_size,
                     legacy_tile_offset=geometry.legacy_offset,
+                    magnification=checkpoint_config.get("magnification"),
                 )
                 top_tile_rows.extend(tile_rows)
                 mass = float(attention.sum())
@@ -528,6 +532,7 @@ def generate_attention_heatmaps(
                         "slide_name": slide_name,
                         "tissue_name": tissue_name,
                         "bag_level": dataset.bag_level,
+                        "magnification": checkpoint_config.get("magnification"),
                         "tile_size": geometry.tile_size,
                         "legacy_tile_offset": geometry.legacy_offset,
                         "true_class": class_names[true_label],

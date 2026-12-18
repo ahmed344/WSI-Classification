@@ -11,6 +11,7 @@ from typing import Any
 import yaml
 
 from clam.config_loader import resolve_feature_file_suffix, resolve_input_dim
+from feature_extraction.scales import normalize_magnification
 
 
 def load_config(config_path: str | None = None) -> dict[str, Any]:
@@ -24,12 +25,15 @@ def load_config(config_path: str | None = None) -> dict[str, Any]:
             overrides = yaml.safe_load(stream)
         if not isinstance(overrides, dict):
             raise ValueError("Configuration must contain a YAML mapping.")
+        # A pre-multiscale YAML with no target refers to the original unsuffixed files.
+        config["magnification"] = overrides.get("magnification")
         for key, value in overrides.items():
             if isinstance(value, dict) and isinstance(config.get(key), dict):
                 config[key] = {**config[key], **value}
             else:
                 config[key] = value
     validate_config(config)
+    config["magnification"] = normalize_magnification(config.get("magnification"))
     config["input_dim"] = resolve_input_dim(config)
     config["feature_file_suffix"] = resolve_feature_file_suffix(config)
     for key in ("data_root", "output_dir"):

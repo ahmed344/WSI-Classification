@@ -524,6 +524,7 @@ def train_logistic_regression(config_path: Optional[str] = None) -> Dict[str, st
 
     history_document = {
         "model_schema": MODEL_SCHEMA,
+        "magnification": config.get("magnification"),
         "class_folders": class_folders,
         "bag_level": str(config["bag_level"]),
         "train_bags": len(train_dataset),
@@ -540,6 +541,7 @@ def train_logistic_regression(config_path: Optional[str] = None) -> Dict[str, st
     )
     report = {
         "model_schema": MODEL_SCHEMA,
+        "magnification": config.get("magnification"),
         "backend": "pytorch",
         "fit_device": best_model.fit_device_,
         "checkpoint": str(checkpoint_path),

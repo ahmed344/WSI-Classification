@@ -22,6 +22,7 @@ from camil.config_loader import load_config, resolve_checkpoint
 from camil.dataset import create_bag_dataset
 from camil.model import MODEL_SCHEMA, create_model
 from camil.runtime import create_loader, resolve_device, run_epoch, split_manifest
+from feature_extraction.scales import check_magnification
 
 
 def print_split_metrics(name: str, bag_count: int, metrics: dict[str, Any]) -> None:
@@ -61,6 +62,7 @@ def evaluate_checkpoint(config_path: str | None = None, checkpoint_path: str | N
     if payload.get("model_schema") != MODEL_SCHEMA:
         raise ValueError(f"Checkpoint is not a {MODEL_SCHEMA} model: {path}")
     config = dict(payload["config"])
+    check_magnification(runtime, config)
     for key in ("device", "num_workers", "prefetch_factor", "evaluation_batch_size",
                 "slide_evaluation_batch_size"):
         config[key] = runtime[key]
@@ -102,6 +104,7 @@ def evaluate_checkpoint(config_path: str | None = None, checkpoint_path: str | N
             summary_path = Path(artifacts["summary"])
             summary = json.loads(summary_path.read_text(encoding="utf-8"))
             summary.update(loss=metrics["loss"], checkpoint=str(path),
+                           magnification=config.get("magnification"),
                            checkpoint_epoch=payload["epoch"], bag_level=level, split=split)
             summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
             results[name] = {**summary, "artifacts": artifacts}
