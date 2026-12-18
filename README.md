@@ -33,15 +33,15 @@ flowchart TB
 ## Key Capabilities
 
 - **WSI preprocessing:** segment tissue regions and export pyramidal OME-TIFF crops.
-- **Feature extraction:** generate per-tissue embeddings (`*_features.pt`) and tile coordinates (`*_tiles.csv`).
+- **Feature extraction** produces calibrated native-20× embeddings for H-Optimus, UNI2-h and GenBio.
 - **MIL classification:** train CLAM-MB on variable-length tissue bags with attention and clustering regularization.
 - **Evaluation outputs:** confusion matrix, classification report, and prediction artifacts.
 - **Interpretability:** visualize class-branch and averaged attention maps over tissue regions.
-- **Metadata utility:** inject objective magnification (`NominalMagnification`) into OME-TIFF metadata.
+- **Calibration** checks cropped OME pixel sizes against the original NDPI scan headers.
 
 ## Repository Structure
 
-- `segmentation/` - Tissue detection, crop export, and OME magnification utility.
+- `segmentation/` - Tissue detection, crop export and standalone tiling.
 - `feature_extraction/` - Tile dataset and embedding inference pipeline.
 - `clam/` - Dataset, CLAM model, training, evaluation, and attention visualization.
 - `camil/` - CAMIL context-aware MIL with matching CLAM/LR sampling and training/evaluation diagnostics.
@@ -63,50 +63,107 @@ conda activate wsi-env
 If you use the devcontainer, dependencies are defined in:
 `.devcontainer/Dockerfile` and `.devcontainer/requirements.txt`.
 
-### 2) Prepare Data
+### 2) Check calibration
 
-The scripts assume local data under:
-`/workspaces/WSI-Classification/data/HE-MYO/`
-
-Expected processed structure for CLAM:
-
-```text
-data/HE-MYO/Processed/
-  Healthy/
-    slide_A/
-      tissue_001.ome.tiff
-      tissue_001_tiles.csv
-      tissue_001_features.pt
-  Myopathic/
-    slide_B/
-      tissue_002.ome.tiff
-      tissue_002_tiles.csv
-      tissue_002_features.pt
-  Dystrophic/
-  Inflammatory/
-  Neurogenic/
-```
-
-### 3) Run the Pipeline
-
-From repository root:
+Run the following commands at the repository root in the Dev Container.
+The existing `data/HE-MYO/Processed/<class>/<slide>/*.ome.tiff` crops preserve
+level-zero pixels. Keep these crops in place. The first run needs the HDD at
+`data/HDD/Data/HE-MYO/Raw/`. Each slide folder must match exactly one NDPI
+filename stem, including any spaces. The dry run validates every crop without
+writing files, loading model weights or running inference.
 
 ```bash
-# (A) Tissue preprocessing / cropping
-python segmentation/crop_tissues_multislides.py
-
-# (B) Feature extraction on processed tissues
-python feature_extraction/inference.py
-
-# (C) Train CLAM-MB classifier
-python clam/train.py
-
-# (D) Evaluate trained model
-python clam/evaluate.py
-
-# (E) Generate attention heatmaps
-python clam/visualize_attention.py
+python segmentation/create_tiles.py --dry-run --refresh-calibration
 ```
+
+| Original objective | Expected native µm/px | Level-zero read and stride | Model input |
+|---|---:|---:|---:|
+| 20× | 0.46 | 224 × 224 | 224 × 224 unchanged |
+| 40× | 0.23 | 448 × 448 | 224 × 224 after resizing |
+
+Both footprints span about 103 µm per side. These thresholds are specific to
+the HE-MYO scanners. The resolver checks both axes, requires NDPI pixel spacing
+within 5% of the expected value and accepts up to 0.5% disagreement with OME
+spacing. Missing OME values use the original header. Unsupported, missing or
+ambiguous scans and conflicting calibration stop extraction before inference.
+
+### 3) Generate corrected grids and features
+
+Each encoder creates its own missing grids and QC previews, so the standalone
+tiling command is optional. Run the desired encoder commands sequentially.
+
+```bash
+python segmentation/create_tiles.py
+python feature_extraction/inference.py
+python feature_extraction/inference_uni2h.py
+python feature_extraction/inference_genbio.py
+```
+
+H-Optimus uses `models/H-Optimus-0.pth`. UNI2-h uses `models/uni2-h.pth`
+when present, otherwise the existing Hugging Face model. GenBio uses the
+Hugging Face `genbio-ai/genbio-pathfm` loader with its remote model code enabled.
+Model downloads require access to the relevant repositories.
+
+All commands accept `--input-root`, `--raw-root`, `--output-root`, `--qc-root`
+and repeatable `--crop 'Class/Slide/name.ome.tiff'` selections. Give a pilot
+its own output and QC roots. Encoder runs also accept `--batch-size` and
+`--num-workers`. A successful non-dry preflight caches verified headers by
+slide and raw root in the output directory. Use `--refresh-calibration`
+after changing the originals. The OME crop is checked on every run.
+
+```text
+data/HE-MYO/Processed_v2/<class>/<slide>/
+  tissue_001.ome.tiff              # relative link to the original crop
+  tissue_001_tiles.csv             # id,x,y in row-major order
+  tissue_001_tiles.json            # calibration, window and CSV checksum
+  tissue_001_features_uni2h.pt     # one feature row per CSV row
+  tissue_001_features_uni2h.json   # model, grid and tensor checksums
+```
+
+The CSV stores centers in level-zero crop pixels. The mask and encoder read
+the same complete square starting at `(x - side/2, y - side/2)`. Right and
+bottom remainders are excluded. The HSV mask keeps windows with at least
+25% accepted pixels. Inspect actual tile outlines under
+`data/HE-MYO/Quality_controls/create_tiles_v2/<class>/<slide>/`.
+
+Rerun the same command after interruption. The extractor checks the crop,
+grid, row order, feature dimensions and checksums before skipping a tensor.
+If validation fails, investigate the reported crop or choose a fresh output
+directory. Keep each CSV, metadata file and tensor together. The original
+`Processed` tree remains unchanged.
+
+### 4) Train and visualize
+
+The existing model configs still point to the original dataset. After a
+complete extraction for your selected encoder, set `data_root` in the
+corresponding config to the new tree and match `feature_model` to
+`hoptimus`, `uni2h` or `genbio`. For example, copy `clam/config.yml` to
+`clam/config_v2.yml` and update these keys.
+
+```yaml
+data_root: ../data/HE-MYO/Processed_v2
+output_dir: ../data/HE-MYO/Results_v2
+feature_model: uni2h
+```
+
+Use the new config for training and the resulting checkpoint for evaluation
+and heatmaps. Old checkpoints can retain their original data paths. Avoid
+training on a partial run because datasets discover bags from saved tensors.
+
+```bash
+python -c 'from clam.train import train; train("clam/config_v2.yml")'
+python -c 'from clam.evaluate import evaluate_checkpoint; evaluate_checkpoint("clam/config_v2.yml")'
+python -m clam.visualize_attention --config clam/config_v2.yml
+```
+
+CLAM, CAMIL, logistic regression, DG-SSM-MIL and PANTHER read the native
+window size from each crop's `*_tiles.json`. The configured visualization
+tile size applies to legacy files only. For historical 448-pixel reads
+that used CSV coordinates as upper-left corners, add `--legacy-tile-offset`
+to the visualization command. This moves the displayed and exported centers
+224 pixels right and down while leaving source CSVs and model inputs intact.
+This option is rejected for corrected grids. It cannot change the tissue
+content or magnification of historical embeddings.
 
 ### CAMIL
 
@@ -147,15 +204,6 @@ tile caps and weighted sampling remain optional project extensions. The
 devcontainer supplies the required CUDA-compatible PyTorch Geometric,
 `torch-cluster`, and `mamba-ssm` packages.
 
-Optional utility to add/update OME magnification metadata:
-
-```bash
-python segmentation/add_ome_magnification.py \
-  --input /path/to/tissue.ome.tiff \
-  --magnification 20 \
-  --output /path/to/tissue.with_mag.ome.tiff
-```
-
 ## Configuration
 
 - Main CLAM configuration: `clam/config.yml`
@@ -166,7 +214,7 @@ python segmentation/add_ome_magnification.py \
 
 Typical generated artifacts include:
 
-- `*_features.pt` - per-tile feature embeddings per tissue
+- `*_features_<model>.pt` - per-tile feature embeddings per tissue
 - `*_tiles.csv` - tile center coordinates
 - `checkpoints/best_model.pth` - best training checkpoint
 - evaluation reports and confusion matrices under the configured results directory

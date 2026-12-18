@@ -24,7 +24,7 @@ import torch
 from clam.train import seed_everything
 from clam.visualize_attention import (add_attention_colorbar, draw_attention,
                                       draw_evidence, evidence_color_limit,
-                                      find_tissue_image, load_tissue_thumbnail,
+                                      find_tissue_image,
                                       prediction_highlight_bbox, safe_filename,
                                       tile_vertices, true_class_outline_bbox,
                                       validate_aligned_bag)
@@ -32,6 +32,8 @@ from camil.config_loader import load_config, resolve_checkpoint, validate_visual
 from camil.dataset import create_bag_dataset
 from camil.model import MODEL_SCHEMA, create_model
 from camil.runtime import create_loader, resolve_device, split_manifest
+from feature_extraction.geometry import resolve_geometry
+from feature_extraction.heatmap import configure_spatial_axis, draw_tissue_thumbnail
 
 
 ATTENTION_COLORBAR_LABELS = {"MIL attention": "k_alpha", "Neighbor attention": "alpha"}
@@ -68,15 +70,10 @@ def save_attention_figure(*, maps: np.ndarray, names: list[str], coordinates: np
     """Use CLAM/LR coordinate rectangles and thumbnail layout for shared CAMIL scores."""
     figure, axes = plt.subplots(1, len(names) + 1, figsize=(4 * (len(names) + 1), 4))
     try:
-        thumbnail = load_tissue_thumbnail(image_path, thumbnail_size)
-        if thumbnail is None:
-            axes[0].text(0.5, 0.5, "Thumbnail\nNot Available", ha="center", va="center")
-        else:
-            axes[0].imshow(thumbnail)
+        dimensions = draw_tissue_thumbnail(axes[0], image_path, thumbnail_size)
         axes[0].set_title("Original", pad=14)
-        axes[0].axis("off")
         for axis, scores, name in zip(axes[1:], maps, names):
-            draw_attention(axis, coordinates, scores, tile_size)
+            draw_attention(axis, coordinates, scores, tile_size, dimensions)
             axis.set_title(name, pad=14)
             add_attention_colorbar(figure, axis, scores,
                                    label=ATTENTION_COLORBAR_LABELS.get(name))
@@ -154,16 +151,11 @@ def save_attention_evidence_figure(*, maps: np.ndarray, names: list[str],
         rows = figure.add_gridspec(2, 1, hspace=0.38)
         top = rows[0].subgridspec(1, len(names) + 2, wspace=0.32)
         original_axis = figure.add_subplot(top[0, 0])
-        thumbnail = load_tissue_thumbnail(image_path, thumbnail_size)
-        if thumbnail is None:
-            original_axis.text(0.5, 0.5, "Thumbnail\nNot Available", ha="center", va="center")
-        else:
-            original_axis.imshow(thumbnail)
+        dimensions = draw_tissue_thumbnail(original_axis, image_path, thumbnail_size)
         original_axis.set_title("Original", pad=14)
-        original_axis.axis("off")
         for index, (scores, name) in enumerate(zip(maps, names), start=1):
             axis = figure.add_subplot(top[0, index])
-            draw_attention(axis, coordinates, scores, tile_size)
+            draw_attention(axis, coordinates, scores, tile_size, dimensions)
             axis.set_title(name, pad=14)
             add_attention_colorbar(figure, axis, scores,
                                    label=ATTENTION_COLORBAR_LABELS.get(name))
@@ -174,13 +166,7 @@ def save_attention_evidence_figure(*, maps: np.ndarray, names: list[str],
         attribution_axis.add_collection(PolyCollection(
             tile_vertices(coordinates, tile_size), linewidths=0, edgecolors="none",
             facecolors=plt.cm.magma(normalization(attribution)), closed=True))
-        half_tile = tile_size / 2.0
-        attribution_axis.set_xlim(coordinates[:, 0].min() - half_tile,
-                                  coordinates[:, 0].max() + half_tile)
-        attribution_axis.set_ylim(coordinates[:, 1].max() + half_tile,
-                                  coordinates[:, 1].min() - half_tile)
-        attribution_axis.set_aspect("equal", adjustable="box")
-        attribution_axis.axis("off")
+        configure_spatial_axis(attribution_axis, coordinates, tile_size, dimensions)
         attribution_axis.set_title("Attribution (all classes)", pad=14)
         figure.colorbar(plt.cm.ScalarMappable(norm=normalization, cmap="magma"),
                         ax=attribution_axis, orientation="vertical", pad=0.04,
@@ -191,7 +177,7 @@ def save_attention_evidence_figure(*, maps: np.ndarray, names: list[str],
         is_correct = predicted_class == true_class
         for index, name in enumerate(classes):
             axis = figure.add_subplot(bottom[0, index])
-            draw_evidence(axis, coordinates, evidence[index], tile_size, color_limit)
+            draw_evidence(axis, coordinates, evidence[index], tile_size, color_limit, dimensions)
             predicted = name == predicted_class
             if predicted:
                 title_bbox = prediction_highlight_bbox(is_correct)
@@ -218,7 +204,8 @@ def save_attention_evidence_figure(*, maps: np.ndarray, names: list[str],
 
 
 def render_sample(model, sample: dict, device, classes: list[str], config: dict,
-                  settings: dict, output_dir: Path, executor=None) -> tuple[list, list]:
+                  settings: dict, output_dir: Path, executor=None, *,
+                  legacy_tile_offset: bool = False) -> tuple[list, list]:
     """Infer once on the intact sampled graph, then separate tissues for rendering."""
     output = model(sample["features"].to(device), sample["edge_index"].to(device),
                    sample["edge_weight"].to(device), return_tile_features=settings["evidence"])
@@ -240,6 +227,7 @@ def render_sample(model, sample: dict, device, classes: list[str], config: dict,
     predicted = int(output["predictions"].item())
     true_class = classes[sample["label"]]
     slide_key = sample["provenance"]["slide_key"]
+    paths = sample["provenance"].get("tiles_paths")
     selectors = settings["samples"]
     keys, names = [], []
     if settings["attention_source"] in ("mil", "both"):
@@ -272,15 +260,21 @@ def render_sample(model, sample: dict, device, classes: list[str], config: dict,
         image_path = find_tissue_image(config["data_root"], true_class,
                                        sample["slide_name"], tissue_name)
         output_path = output_dir / f"{stem}_attention.png"
+        geometry = resolve_geometry(
+            paths[index] if paths else None, settings["tile_size"],
+            legacy_offset=legacy_tile_offset,
+        )
+        tissue_coordinates = geometry.centers(coordinates[mask].numpy())
         tissue_scores = {key: value[mask].numpy() for key, value in scores.items()}
         arguments = dict(maps=np.stack([tissue_scores[key] for key in keys]), names=names,
-                         coordinates=coordinates[mask].numpy(), image_path=image_path,
+                         coordinates=tissue_coordinates, image_path=image_path,
                          output_path=output_path,
                          title=f"Slide: {sample['slide_name']} | Tissue: {tissue_name}",
-                         tile_size=settings["tile_size"], thumbnail_size=settings["thumbnail_size"],
+                         tile_size=geometry.tile_size, thumbnail_size=settings["thumbnail_size"],
                          dpi=settings["dpi"])
         renderer = save_attention_figure
         record.update(heatmap_path=str(output_path),
+                      tile_size=geometry.tile_size, legacy_tile_offset=geometry.legacy_offset,
                       image_path=str(image_path) if image_path else None,
                       attention_mass=float(tissue_scores["attention_weights"].sum()),
                       neighbor_attention_mass=float(tissue_scores["neighbor_attention"].sum()))
@@ -328,7 +322,8 @@ def render_sample(model, sample: dict, device, classes: list[str], config: dict,
             score_path = output_dir / f"{stem}_scores.npz"
             # Keep raw bag-normalized weights: never renormalize within a tissue.
             np.savez_compressed(score_path, **tissue_scores, **evidence_export,
-                                coordinates=coordinates[mask].numpy(),
+                                coordinates=tissue_coordinates, tile_size=geometry.tile_size,
+                                legacy_tile_offset=geometry.legacy_offset,
                                 tile_indices=sample["tile_indices"][mask].numpy(),
                                 tissue_indices=tissue_indices[mask].numpy())
             record["tile_scores_path"] = str(score_path)
@@ -338,7 +333,8 @@ def render_sample(model, sample: dict, device, classes: list[str], config: dict,
 
 def visualize_checkpoint(config_path: str | None = None, checkpoint_path: str | None = None,
                          *, splits: list[str] | None = None, samples: list[str] | None = None,
-                         output_dir: str | None = None) -> dict[str, Any]:
+                         output_dir: str | None = None,
+                         legacy_tile_offset: bool = False) -> dict[str, Any]:
     """Render a saved model with editable display controls and frozen data settings.
 
     Old CAMIL checkpoints need no migration. The full split manifest is checked
@@ -400,7 +396,8 @@ def visualize_checkpoint(config_path: str | None = None, checkpoint_path: str | 
                 for batch in loader:
                     for sample in batch:
                         rows, futures = render_sample(model, sample, device, classes, config,
-                                                      settings, destination, executor)
+                                                      settings, destination, executor,
+                                                      legacy_tile_offset=legacy_tile_offset)
                         records.extend(rows)
                         pending.extend(futures)
                     # Bound queued arrays when rendering large slide collections.
@@ -432,9 +429,14 @@ def main() -> None:
     parser.add_argument("--splits", nargs="+", choices=("train", "val", "test"))
     parser.add_argument("--samples", nargs="*", help="Exact Class/Slide[/Tissue] IDs; empty selects none")
     parser.add_argument("--output-dir", default=None)
+    parser.add_argument(
+        "--legacy-tile-offset", action="store_true",
+        help="Treat legacy CSV coordinates as the top-left corners read by the old extractor.",
+    )
     args = parser.parse_args()
     visualize_checkpoint(args.config, args.checkpoint, splits=args.splits,
-                         samples=args.samples, output_dir=args.output_dir)
+                         samples=args.samples, output_dir=args.output_dir,
+                         legacy_tile_offset=args.legacy_tile_offset)
 
 
 if __name__ == "__main__":

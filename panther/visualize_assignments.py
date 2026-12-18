@@ -15,6 +15,7 @@ import hashlib
 import json
 import math
 import re
+import sys
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence
 
@@ -37,17 +38,21 @@ try:
 except ImportError:  # pragma: no cover - OpenSlide remains available as fallback.
     tifffile = None
 
-from .config_loader import load_config, resolve_evaluation_run
-from .panther_dataset import (
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from feature_extraction.geometry import resolve_geometry
+from panther.config_loader import load_config, resolve_evaluation_run
+from panther.panther_dataset import (
     PantherSlideDataset,
     build_datasets,
     load_split_manifest,
     select_tile_indices,
     stable_seed,
 )
-from .panther_model import LinearClassifier
-from .prototype import load_prototypes
-from .train_panther import (
+from panther.panther_model import LinearClassifier
+from panther.prototype import load_prototypes
+from panther.train_panther import (
     MODEL_SCHEMA,
     create_panther,
     plot_training_history,
@@ -88,6 +93,11 @@ def parse_args() -> argparse.Namespace:
         help="Exact class/slide key to render; may be repeated.",
     )
     parser.add_argument("--output-dir", default=None)
+    parser.add_argument(
+        "--legacy-tile-offset",
+        action="store_true",
+        help="Treat legacy CSV coordinates as the top-left corners read by the old extractor.",
+    )
     return parser.parse_args()
 
 
@@ -581,6 +591,11 @@ def _visualize_slide(
     individual_paths = paths["tissues"]
     for tissue, coordinates, labels in tissue_assignments:
         tissue_name = str(tissue["tissue_name"])
+        geometry = resolve_geometry(
+            tissue["tiles_path"],
+            int(settings["tile_size"]),
+            bool(settings.get("legacy_tile_offset", False)),
+        )
         image_path = find_tissue_image(
             Path(str(config["data_root"])), str(item["class_name"]),
             str(item["slide_name"]), tissue_name,
@@ -590,7 +605,7 @@ def _visualize_slide(
         )
         original = Image.fromarray(preview)
         overlay = blend_categorical_overlay(
-            preview, coordinates, labels, dimensions, int(settings["tile_size"]),
+            preview, geometry.centers(coordinates), labels, dimensions, geometry.tile_size,
             float(settings["alpha"]), color_map,
         )
         tissues.append((tissue_name, original, overlay))
@@ -602,6 +617,8 @@ def _visualize_slide(
                 "tissue_name": tissue_name,
                 "source_image": str(image_path),
                 "coordinates": str(tissue["tiles_path"]),
+                "tile_size": geometry.tile_size,
+                "legacy_tile_offset": geometry.legacy_offset,
                 "rendered_tiles": int(len(labels)),
                 "assignment_map": str(tissue_output) if tissue_output else None,
             }
@@ -717,6 +734,7 @@ def run_visualization(
     max_slides_override: Optional[int] = None,
     slide_keys: Optional[Sequence[str]] = None,
     output_override: Optional[str] = None,
+    legacy_tile_offset: bool = False,
 ) -> Dict[str, Any]:
     """Render original-style PANTHER visualizations for a checkpoint split.
 
@@ -726,6 +744,7 @@ def run_visualization(
         max_slides_override (Optional[int]): Optional slide cap.
         slide_keys (Optional[Sequence[str]]): Optional exact slide keys to render.
         output_override (Optional[str]): Optional visualization output directory.
+        legacy_tile_offset: Apply the half-tile correction to legacy coordinates.
 
     Returns:
         Dict[str, Any]: Visualization manifest payload written to disk.
@@ -754,6 +773,7 @@ def run_visualization(
         raise ValueError("Current dataset class order disagrees with the checkpoint.")
 
     settings = dict(runtime_config["visualization"])
+    settings["legacy_tile_offset"] = legacy_tile_offset
     split = split_override or str(settings["split"])
     maximum = (
         max_slides_override if max_slides_override is not None
@@ -867,6 +887,7 @@ def main() -> None:
         max_slides_override=arguments.max_slides,
         slide_keys=arguments.slide_key,
         output_override=arguments.output_dir,
+        legacy_tile_offset=arguments.legacy_tile_offset,
     )
 
 

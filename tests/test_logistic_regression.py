@@ -1420,6 +1420,42 @@ def test_split_attribution_output_dir_nests_each_sample(tmp_path: Path) -> None:
         split_attribution_output_dir(tmp_path, "")
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_heatmap_geometry_per_tissue(tmp_path: Path, synthetic_data_root: Path,
+                                     monkeypatch: pytest.MonkeyPatch, legacy: bool) -> None:
+    """Apply the crop-specific size or historical offset after splitting the slide."""
+    import logistic_regression.visualize_attribution as visualization
+
+    dataset = WSIBagDataset(
+        str(synthetic_data_root), feature_file_suffix=FEATURE_SUFFIX, bag_level="slide"
+    )
+    dataset.indices = dataset.indices[:1]
+    sample = dataset[0]
+    if not legacy:
+        path = Path(sample["provenance"]["tiles_paths"][1])
+        path.with_suffix(".json").write_text(json.dumps({
+            "extraction_version": 2, "tile_size": 224, "level": 0,
+            "coordinate_convention": "center", "magnification": 20,
+        }))
+    calls = []
+    monkeypatch.setattr(visualization, "save_attribution_figure",
+                        lambda **kwargs: calls.append(kwargs))
+    rows, _ = visualization.render_split_attributions(
+        model=make_fitted_attribution_model(FEATURE_DIM, len(CLASS_NAMES)),
+        dataset=dataset, config={"random_seed": 42}, class_folders=CLASS_NAMES,
+        pooling_statistics=["mean", "standard_deviation"], epsilon=1e-8,
+        data_root=str(synthetic_data_root), output_dir=tmp_path / "maps",
+        bag_level="slide", split="train", tile_size=448, thumbnail_size=64,
+        render_dpi=50, render_workers=1, legacy_tile_offset=legacy,
+    )
+    sizes = [448, 448] if legacy else [448, 224]
+    assert [row["tile_size"] for row in rows] == sizes
+    assert [call["tile_size"] for call in calls] == sizes
+    for index, call in enumerate(calls):
+        centers = sample["coordinates"][sample["tissue_indices"] == index].numpy()
+        np.testing.assert_array_equal(call["coordinates"], centers + (224 if legacy else 0))
+
+
 def test_visualize_attribution_renders_only_requested_splits(
     tmp_path: Path,
     synthetic_data_root: Path,

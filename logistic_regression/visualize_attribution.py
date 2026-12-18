@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import multiprocessing as mp
+import sys
 from concurrent.futures import Future, ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, TypedDict, Union
@@ -17,15 +18,15 @@ from matplotlib.axes import Axes
 from matplotlib.collections import PolyCollection
 from tqdm import tqdm
 
-try:
-    import openslide
-except ImportError:  # pragma: no cover - depends on system OpenSlide packages.
-    openslide = None
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-try:
-    from PIL import Image
-except ImportError:  # pragma: no cover - optional thumbnail fallback.
-    Image = None
+from feature_extraction.geometry import resolve_geometry
+from feature_extraction.heatmap import (
+    configure_spatial_axis,
+    draw_tissue_thumbnail,
+    load_tissue_thumbnail as load_tissue_thumbnail,
+)
 
 try:
     from .config_loader import (
@@ -729,6 +730,7 @@ def draw_tile_map(
     colormap: Any,
     vmin: float,
     vmax: float,
+    dimensions: tuple[int, int] | None = None,
 ) -> None:
     """Draw aligned tile rectangles colored by one attribution map.
 
@@ -740,6 +742,7 @@ def draw_tile_map(
         colormap (Any): Matplotlib colormap used for face colors.
         vmin (float): Colormap lower bound.
         vmax (float): Colormap upper bound.
+        dimensions: Source width and height in level-zero pixels.
 
     Returns:
         None: Rectangles and spatial limits are applied in place.
@@ -749,7 +752,6 @@ def draw_tile_map(
     if vmax <= vmin:
         raise ValueError("Colormap upper bound must exceed the lower bound.")
     normalization = plt.Normalize(vmin=vmin, vmax=vmax)
-    half_tile = tile_size / 2.0
     collection = PolyCollection(
         tile_vertices(coordinates, tile_size),
         linewidths=0,
@@ -758,16 +760,7 @@ def draw_tile_map(
         closed=True,
     )
     axis.add_collection(collection)
-    axis.set_xlim(
-        float(coordinates[:, 0].min()) - half_tile,
-        float(coordinates[:, 0].max()) + half_tile,
-    )
-    axis.set_ylim(
-        float(coordinates[:, 1].max()) + half_tile,
-        float(coordinates[:, 1].min()) - half_tile,
-    )
-    axis.set_aspect("equal", adjustable="box")
-    axis.axis("off")
+    configure_spatial_axis(axis, coordinates, tile_size, dimensions)
 
 
 def add_map_colorbar(
@@ -880,41 +873,6 @@ def find_tissue_image(
         and any(path.name.lower().endswith(suffix) for suffix in suffixes)
     ]
     return sorted(candidates, key=lambda path: (len(path.name), path.name))[0] if candidates else None
-
-
-def load_tissue_thumbnail(
-    image_path: Optional[Path],
-    thumbnail_size: int,
-) -> Optional[np.ndarray]:
-    """Load a tissue thumbnail with OpenSlide and Pillow fallbacks.
-
-    Args:
-        image_path (Optional[Path]): Located tissue image path.
-        thumbnail_size (int): Maximum thumbnail width and height.
-
-    Returns:
-        Optional[np.ndarray]: RGB thumbnail array, or ``None`` on failure.
-    """
-    if image_path is None:
-        return None
-    if thumbnail_size <= 0:
-        raise ValueError("thumbnail_size must be positive.")
-    if openslide is not None:
-        try:
-            with openslide.OpenSlide(str(image_path)) as slide:
-                return np.asarray(
-                    slide.get_thumbnail((thumbnail_size, thumbnail_size)).convert("RGB")
-                )
-        except Exception:
-            pass
-    if Image is not None:
-        try:
-            with Image.open(image_path) as image:
-                image.thumbnail((thumbnail_size, thumbnail_size))
-                return np.asarray(image.convert("RGB"))
-        except Exception as error:
-            tqdm.write(f"Warning: Could not load thumbnail '{image_path}': {error}")
-    return None
 
 
 def _predicted_title(label: str, is_predicted: bool) -> Tuple[str, Dict[str, Any]]:
@@ -1067,6 +1025,9 @@ def save_attribution_figure(
             signed_colorbar_label("Signed std logit evidence", std_limit),
         ),
     )
+    original_axis = figure.add_subplot(grid[:, 0])
+    dimensions = draw_tissue_thumbnail(original_axis, image_path, thumbnail_size)
+    original_axis.set_title("Original", fontweight="bold")
     for row_index, spec in enumerate(row_specs):
         (
             all_values,
@@ -1090,6 +1051,7 @@ def save_attribution_figure(
             all_cmap,
             all_vmin,
             all_vmax,
+            dimensions,
         )
         if row_index == 0:
             all_axis.set_title("All classes")
@@ -1120,6 +1082,7 @@ def save_attribution_figure(
                 class_cmap,
                 class_vmin,
                 class_vmax,
+                dimensions,
             )
             if row_index == 0:
                 title, title_kwargs = _predicted_title(
@@ -1138,16 +1101,6 @@ def save_attribution_figure(
             cax=figure.add_subplot(grid[row_index, class_colorbar_column]),
         )
 
-    original_axis = figure.add_subplot(grid[:, 0])
-    thumbnail = load_tissue_thumbnail(image_path, thumbnail_size)
-    if thumbnail is None:
-        original_axis.text(
-            0.5, 0.5, "Thumbnail\nNot Available", ha="center", va="center"
-        )
-    else:
-        original_axis.imshow(thumbnail)
-    original_axis.set_title("Original", fontweight="bold")
-    original_axis.axis("off")
     figure.suptitle(
         f"Slide: {slide_name} | Tissue: {tissue_name}\n"
         f"True: {true_class} | Predicted: {predicted_class} "
@@ -1291,6 +1244,7 @@ def render_split_attributions(
     thumbnail_size: int,
     render_dpi: int,
     render_workers: int,
+    legacy_tile_offset: bool = False,
 ) -> Tuple[List[Dict[str, Any]], AttributionColorLimits]:
     """Render per-tissue attribution figures for one nonempty split.
 
@@ -1309,6 +1263,7 @@ def render_split_attributions(
         thumbnail_size (int): Maximum original-tissue thumbnail size.
         render_dpi (int): Positive output DPI.
         render_workers (int): Number of independent figure-rendering processes.
+        legacy_tile_offset (bool): Render legacy patches from their actual read origins.
 
     Returns:
         Tuple[List[Dict[str, Any]], AttributionColorLimits]: Per-tissue
@@ -1398,6 +1353,10 @@ def render_split_attributions(
                     )
                     bag_mean_sums = bag_mean.sum(dim=-1)
                     bag_std_sums = bag_std.sum(dim=-1)
+                    paths = (
+                        batch["provenance"][bag_index].get("tiles_paths")
+                        if batch.get("provenance") else None
+                    )
                     for tissue_index, tissue_name in enumerate(tissue_names):
                         tissue_mask = tissue_indices == tissue_index
                         if not bool(tissue_mask.any()):
@@ -1405,7 +1364,12 @@ def render_split_attributions(
                         numpy_mask = tissue_mask.numpy()
                         tissue_mean = bag_mean[:, tissue_mask].numpy()
                         tissue_std = bag_std[:, tissue_mask].numpy()
-                        tissue_coordinates = coordinates[tissue_mask].numpy()
+                        geometry = resolve_geometry(
+                            paths[tissue_index] if paths else None,
+                            tile_size,
+                            legacy_offset=legacy_tile_offset,
+                        )
+                        tissue_coordinates = geometry.centers(coordinates[tissue_mask].numpy())
                         tissue_features = bag_features[numpy_mask]
                         centred_mean = center_tile_evidence(tissue_mean)
                         centred_std = center_tile_evidence(tissue_std)
@@ -1435,7 +1399,7 @@ def render_split_attributions(
                                     "class_probabilities": class_probabilities,
                                     "image_path": image_path,
                                     "output_path": output_path,
-                                    "tile_size": tile_size,
+                                    "tile_size": geometry.tile_size,
                                     "thumbnail_size": thumbnail_size,
                                     "render_dpi": render_dpi,
                                 },
@@ -1444,6 +1408,8 @@ def render_split_attributions(
                                     "split": split,
                                     "slide_name": str(slide_name),
                                     "tissue_name": tissue_name,
+                                    "tile_size": geometry.tile_size,
+                                    "legacy_tile_offset": geometry.legacy_offset,
                                     "true_class": true_class,
                                     "predicted_class": predicted_class,
                                     "predicted_probability": predicted_probability,
@@ -1529,6 +1495,7 @@ def visualize_attribution(
     samples: Optional[Sequence[str]] = None,
     dpi: Optional[int] = None,
     render_workers: Optional[int] = None,
+    legacy_tile_offset: bool = False,
 ) -> Dict[str, Any]:
     """Render attribution heatmaps for the configured visualization splits.
 
@@ -1540,6 +1507,7 @@ def visualize_attribution(
         samples (Optional[Sequence[str]]): Optional split-name override.
         dpi (Optional[int]): Optional output DPI override.
         render_workers (Optional[int]): Optional figure-process override.
+        legacy_tile_offset (bool): Treat legacy coordinates as patch origins.
 
     Returns:
         Dict[str, Any]: JSON-safe manifest including per-split summaries.
@@ -1609,6 +1577,7 @@ def visualize_attribution(
             thumbnail_size=int(settings["thumbnail_size"]),
             render_dpi=int(settings["dpi"]),
             render_workers=int(settings["render_workers"]),
+            legacy_tile_offset=legacy_tile_offset,
         )
         diagnostics = aggregate_split_diagnostics(tissues)
         diagnostics["color_limits"] = dict(color_limits)
@@ -1677,6 +1646,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--dpi", type=int, default=None, help="Output DPI override.")
     parser.add_argument(
+        "--legacy-tile-offset", action="store_true",
+        help="Treat legacy CSV coordinates as the top-left corners read by the old extractor.",
+    )
+    parser.add_argument(
         "--render-workers",
         type=int,
         default=None,
@@ -1702,6 +1675,7 @@ def main() -> None:
         samples=arguments.samples,
         dpi=arguments.dpi,
         render_workers=arguments.render_workers,
+        legacy_tile_offset=arguments.legacy_tile_offset,
     )
 
 

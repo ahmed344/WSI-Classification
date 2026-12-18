@@ -59,6 +59,11 @@ def write_config(tmp_path, root, **overrides):
                   test_ratio=0.25, batch_size=3, gradient_accumulation_steps=2,
                   num_workers=0, device="cpu", candidate_neighbors=4, neighbors=3,
                   max_tiles_per_bag={"train": 3, "val": None, "test": None})
+    # These synthetic runs have a held-out test split even when a live
+    # experiment config renders validation heatmaps immediately after training.
+    config["visualization"] = {
+        "splits": ["test"], "run_after_training": False, **overrides.pop("visualization", {})
+    }
     config.update(overrides)
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
@@ -397,6 +402,41 @@ def test_visualization_selection_caps_and_errors(tmp_path, synthetic_root):
     assert result["test"]["results"] == []
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_heatmap_geometry_matches_score_export(tmp_path, synthetic_root, monkeypatch, legacy):
+    """The sampled centers sent to CAMIL figures and NPZ must describe identical patches."""
+    from camil import visualize_attention
+
+    torch.manual_seed(42)
+    path, checkpoint, _, datasets, _ = make_visualization_checkpoint(
+        tmp_path, synthetic_root, bag_level="slide",
+        visualization={"splits": ["test"], "max_bags": 1, "render_workers": 1,
+                       "save_tile_scores": True, "evidence": False, "tile_size": 448})
+    sample = datasets["test"][0]
+    if not legacy:
+        first_path = Path(sample["provenance"]["tiles_paths"][0])
+        first_path.with_suffix(".json").write_text(json.dumps({
+            "extraction_version": 2, "tile_size": 224, "level": 0,
+            "coordinate_convention": "center", "magnification": 20,
+        }))
+    calls = []
+    monkeypatch.setattr(visualize_attention, "save_attention_figure",
+                        lambda **kwargs: calls.append(kwargs))
+    result = visualize_attention.visualize_checkpoint(
+        str(path), str(checkpoint), legacy_tile_offset=legacy)["test"]["results"]
+    assert [row["tile_size"] for row in result] == ([448, 448] if legacy else [224, 448])
+    assert len(calls) == len(result)
+    for index, (call, row) in enumerate(zip(calls, result)):
+        mask = sample["tissue_indices"] == index
+        centers = sample["coordinates"][mask].numpy() + (224 if legacy else 0)
+        np.testing.assert_array_equal(call["coordinates"], centers)
+        with np.load(row["tile_scores_path"]) as saved:
+            assert saved["tile_size"] == call["tile_size"] == row["tile_size"]
+            assert saved["legacy_tile_offset"] == legacy
+            np.testing.assert_array_equal(saved["coordinates"], centers)
+            np.testing.assert_array_equal(saved["tile_indices"], sample["tile_indices"][mask])
+
+
 def test_visualization_all_tiles_and_missing_thumbnail(tmp_path, synthetic_root):
     from camil.visualize_attention import visualize_checkpoint
     path, checkpoint, _, datasets, _ = make_visualization_checkpoint(
@@ -425,6 +465,7 @@ def test_invalid_visualization_config(tmp_path, synthetic_root, setting, value):
 
 
 def test_training_visualization_hook_uses_best_checkpoint(tmp_path, synthetic_root, monkeypatch):
+    original_settings = load_config()["visualization"]
     calls = []
     monkeypatch.setattr("camil.visualize_attention.visualize_checkpoint",
                         lambda config_path, checkpoint_path: calls.append((config_path, checkpoint_path)))
@@ -433,7 +474,7 @@ def test_training_visualization_hook_uses_best_checkpoint(tmp_path, synthetic_ro
                         visualization={"run_after_training": True})
     artifacts = train(str(path))
     assert calls == [(str(path), artifacts["best_checkpoint"])]
-    assert load_config()["visualization"]["run_after_training"] is False
+    assert load_config()["visualization"] == original_settings
 
 
 @pytest.mark.parametrize("num_classes", [2, 3])

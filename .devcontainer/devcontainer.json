@@ -1,13 +1,15 @@
 {
-	"name": "WSI-Classification",
-	"build": {
+    "name": "WSI-Classification",
+    "build": {
         "dockerfile": "Dockerfile"
     },
-
-    "runArgs": ["--gpus", "all", "--shm-size=64g"],
-
-	// Configure tool-specific properties.
-	"customizations": {
+    "runArgs": [
+        "--gpus",
+        "all",
+        "--shm-size=64g"
+    ],
+    // Configure tool-specific properties.
+    "customizations": {
         // Configure the vscode.
         "vscode": {
             // Install the vscode extension.
@@ -20,12 +22,11 @@
                 "mechatroner.rainbow-csv"
             ]
         }
-        
     },
-
     // Mount the data directory in the container.
     "mounts": [
         "source=/home/ahmed/Data,target=/workspaces/WSI-Classification/data,type=bind,consistency=cached",
         "source=/home/ahmed/QP-projects,target=/workspaces/WSI-Classification/qp-projects,type=bind,consistency=cached"
-    ]
+    ],
+    "remoteUser": "ubuntu"
 }

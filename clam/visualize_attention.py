@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import multiprocessing as mp
+import sys
 from concurrent.futures import Future, ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -17,15 +18,15 @@ from matplotlib.collections import PolyCollection
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-try:
-    import openslide
-except ImportError:  # pragma: no cover - depends on system OpenSlide packages.
-    openslide = None
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-try:
-    from PIL import Image
-except ImportError:  # pragma: no cover - optional thumbnail fallback.
-    Image = None
+from feature_extraction.geometry import resolve_geometry
+from feature_extraction.heatmap import (
+    configure_spatial_axis,
+    draw_tissue_thumbnail,
+    load_tissue_thumbnail as load_tissue_thumbnail,
+)
 
 try:
     from .dataset import WSIBagDataset, collate_fn, create_bag_dataset
@@ -73,6 +74,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-slides", type=int, default=None)
     parser.add_argument("--dpi", type=int, default=None)
     parser.add_argument("--render-workers", type=int, default=None)
+    parser.add_argument(
+        "--legacy-tile-offset", action="store_true",
+        help="Treat legacy CSV coordinates as the top-left corners read by the old extractor.",
+    )
     return parser.parse_args()
 
 
@@ -247,39 +252,6 @@ def find_tissue_image(
         and any(path.name.lower().endswith(suffix) for suffix in suffixes)
     ]
     return sorted(candidates, key=lambda path: (len(path.name), path.name))[0] if candidates else None
-
-
-def load_tissue_thumbnail(
-    image_path: Optional[Path],
-    thumbnail_size: int,
-) -> Optional[np.ndarray]:
-    """Load a tissue thumbnail with OpenSlide and Pillow fallbacks.
-
-    Args:
-        image_path (Optional[Path]): Located tissue image path.
-        thumbnail_size (int): Maximum thumbnail width and height.
-
-    Returns:
-        Optional[np.ndarray]: RGB thumbnail array, or ``None`` on failure.
-    """
-    if image_path is None:
-        return None
-    if openslide is not None:
-        try:
-            with openslide.OpenSlide(str(image_path)) as slide:
-                return np.asarray(
-                    slide.get_thumbnail((thumbnail_size, thumbnail_size)).convert("RGB")
-                )
-        except Exception:
-            pass
-    if Image is not None:
-        try:
-            with Image.open(image_path) as image:
-                image.thumbnail((thumbnail_size, thumbnail_size))
-                return np.asarray(image.convert("RGB"))
-        except Exception as error:
-            tqdm.write(f"Warning: Could not load thumbnail '{image_path}': {error}")
-    return None
 
 
 def _drop_extreme_magnitudes(
@@ -560,6 +532,7 @@ def draw_attention(
     coordinates: np.ndarray,
     attention: np.ndarray,
     tile_size: int,
+    dimensions: tuple[int, int] | None = None,
 ) -> None:
     """Draw aligned attention rectangles on one spatial axis.
 
@@ -568,6 +541,7 @@ def draw_attention(
         coordinates (np.ndarray): Coordinates shaped ``[N, 2]``.
         attention (np.ndarray): Branch attention shaped ``[N]``.
         tile_size (int): Tile width and height in source-image pixels.
+        dimensions: Source width and height in level-zero pixels.
 
     Returns:
         None: Rectangles and spatial limits are applied in place.
@@ -575,7 +549,6 @@ def draw_attention(
     if coordinates.shape != (attention.shape[0], 2):
         raise ValueError("Attention and coordinates are not exactly aligned.")
     normalized = normalize_attention(attention)
-    half_tile = tile_size / 2.0
     collection = PolyCollection(
         tile_vertices(coordinates, tile_size),
         linewidths=0,
@@ -584,10 +557,7 @@ def draw_attention(
         closed=True,
     )
     axis.add_collection(collection)
-    axis.set_xlim(float(coordinates[:, 0].min()) - half_tile, float(coordinates[:, 0].max()) + half_tile)
-    axis.set_ylim(float(coordinates[:, 1].max()) + half_tile, float(coordinates[:, 1].min()) - half_tile)
-    axis.set_aspect("equal", adjustable="box")
-    axis.axis("off")
+    configure_spatial_axis(axis, coordinates, tile_size, dimensions)
 
 
 def save_attention_figure(
@@ -639,21 +609,14 @@ def save_attention_figure(
     panel_count = 1 + branch_attention.shape[0]
     figure, axes = plt.subplots(1, panel_count, figsize=(4 * panel_count, 4))
     axes_array = np.atleast_1d(axes)
-    thumbnail = load_tissue_thumbnail(image_path, thumbnail_size)
-    if thumbnail is None:
-        axes_array[0].text(
-            0.5, 0.5, "Thumbnail\nNot Available", ha="center", va="center"
-        )
-    else:
-        axes_array[0].imshow(thumbnail)
+    dimensions = draw_tissue_thumbnail(axes_array[0], image_path, thumbnail_size)
     axes_array[0].set_title("Original")
-    axes_array[0].axis("off")
 
     is_multi_branch = branch_attention.shape[0] > 1
     for branch_index, branch_name in enumerate(branch_names):
         axis = axes_array[branch_index + 1]
         attention = branch_attention[branch_index]
-        draw_attention(axis, coordinates, attention, tile_size)
+        draw_attention(axis, coordinates, attention, tile_size, dimensions)
         is_predicted = is_multi_branch and branch_index == predicted_index
         title = f"★ Predicted: {branch_name}" if is_predicted else branch_name
         axis.set_title(
@@ -687,6 +650,7 @@ def draw_evidence(
     evidence: np.ndarray,
     tile_size: int,
     color_limit: float,
+    dimensions: tuple[int, int] | None = None,
 ) -> None:
     """Draw aligned signed evidence rectangles on one spatial axis.
 
@@ -696,6 +660,7 @@ def draw_evidence(
         evidence (np.ndarray): Signed evidence shaped ``[N]``.
         tile_size (int): Tile width and height in level-zero pixels.
         color_limit (float): Positive limit used for symmetric color mapping.
+        dimensions: Source width and height in level-zero pixels.
 
     Returns:
         None: Rectangles and spatial limits are applied in place.
@@ -705,7 +670,6 @@ def draw_evidence(
     if color_limit <= 0.0:
         raise ValueError("Evidence color limit must be positive.")
     normalization = plt.Normalize(vmin=-color_limit, vmax=color_limit)
-    half_tile = tile_size / 2.0
     collection = PolyCollection(
         tile_vertices(coordinates, tile_size),
         linewidths=0,
@@ -714,16 +678,7 @@ def draw_evidence(
         closed=True,
     )
     axis.add_collection(collection)
-    axis.set_xlim(
-        float(coordinates[:, 0].min()) - half_tile,
-        float(coordinates[:, 0].max()) + half_tile,
-    )
-    axis.set_ylim(
-        float(coordinates[:, 1].max()) + half_tile,
-        float(coordinates[:, 1].min()) - half_tile,
-    )
-    axis.set_aspect("equal", adjustable="box")
-    axis.axis("off")
+    configure_spatial_axis(axis, coordinates, tile_size, dimensions)
 
 
 def save_evidence_figure(
@@ -781,21 +736,14 @@ def save_evidence_figure(
     panel_count = 1 + class_evidence.shape[0]
     figure, axes = plt.subplots(1, panel_count, figsize=(4 * panel_count, 4.5))
     axes_array = np.atleast_1d(axes)
-    thumbnail = load_tissue_thumbnail(image_path, thumbnail_size)
-    if thumbnail is None:
-        axes_array[0].text(
-            0.5, 0.5, "Thumbnail\nNot Available", ha="center", va="center"
-        )
-    else:
-        axes_array[0].imshow(thumbnail)
+    dimensions = draw_tissue_thumbnail(axes_array[0], image_path, thumbnail_size)
     axes_array[0].set_title("Original")
-    axes_array[0].axis("off")
 
     for class_index, class_name in enumerate(class_names):
         axis = axes_array[class_index + 1]
         evidence = class_evidence[class_index]
         color_limit = evidence_color_limit(evidence)
-        draw_evidence(axis, coordinates, evidence, tile_size, color_limit)
+        draw_evidence(axis, coordinates, evidence, tile_size, color_limit, dimensions)
         is_predicted = class_index == predicted_index
         title = f"★ Predicted: {class_name}" if is_predicted else class_name
         axis.set_title(
@@ -1015,19 +963,11 @@ def save_attention_evidence_figure(
     grid = figure.add_gridspec(2, class_count + 1, hspace=0.32, wspace=0.28)
     mean_attention = branch_attention.mean(axis=0)
     mean_axis = figure.add_subplot(grid[0, 0])
-    draw_attention(mean_axis, coordinates, mean_attention, tile_size)
+    original_axis = figure.add_subplot(grid[1, 0])
+    dimensions = draw_tissue_thumbnail(original_axis, image_path, thumbnail_size)
+    draw_attention(mean_axis, coordinates, mean_attention, tile_size, dimensions)
     mean_axis.set_title("Mean")
     add_attention_colorbar(figure, mean_axis, mean_attention)
-
-    original_axis = figure.add_subplot(grid[1, 0])
-    thumbnail = load_tissue_thumbnail(image_path, thumbnail_size)
-    if thumbnail is None:
-        original_axis.text(
-            0.5, 0.5, "Thumbnail\nNot Available", ha="center", va="center"
-        )
-    else:
-        original_axis.imshow(thumbnail)
-    original_axis.axis("off")
 
     is_correct = true_class == predicted_class
     if branch_attention.shape[0] == 1:
@@ -1041,7 +981,7 @@ def save_attention_evidence_figure(
         zip(attention_axes, branch_names)
     ):
         attention = branch_attention[branch_index]
-        draw_attention(axis, coordinates, attention, tile_size)
+        draw_attention(axis, coordinates, attention, tile_size, dimensions)
         is_predicted = (
             branch_attention.shape[0] == 1 or branch_index == predicted_index
         )
@@ -1083,7 +1023,7 @@ def save_attention_evidence_figure(
         axis = figure.add_subplot(grid[1, class_index + 1])
         evidence = class_evidence[class_index]
         color_limit = evidence_color_limit(evidence)
-        draw_evidence(axis, coordinates, evidence, tile_size, color_limit)
+        draw_evidence(axis, coordinates, evidence, tile_size, color_limit, dimensions)
         _, percentage = top_positive_evidence_contribution(
             evidence, float(bag_evidence_sums[class_index])
         )
@@ -1181,6 +1121,7 @@ def evaluate_with_attention(
     thumbnail_size: int = 512,
     render_dpi: int = 150,
     render_workers: int = 1,
+    legacy_tile_offset: bool = False,
 ) -> List[Dict[str, Any]]:
     """Render exactly aligned attention and evidence for each bag and tissue.
 
@@ -1196,6 +1137,7 @@ def evaluate_with_attention(
         thumbnail_size (int): Maximum thumbnail width and height.
         render_dpi (int): Positive output resolution in dots per inch.
         render_workers (int): Number of independent figure-rendering processes.
+        legacy_tile_offset (bool): Render legacy patches from their actual read origins.
 
     Returns:
         List[Dict[str, Any]]: One attention/evidence summary per rendered tissue.
@@ -1297,13 +1239,22 @@ def evaluate_with_attention(
                             f"received {attention.shape[0]}."
                         )
 
+                    paths = (
+                        batch["provenance"][bag_index].get("tiles_paths")
+                        if batch.get("provenance") else None
+                    )
                     for tissue_index, tissue_name in enumerate(tissue_names):
                         tissue_mask = tissue_indices == tissue_index
                         if not bool(tissue_mask.any()):
                             continue
                         tissue_attention = attention[:, tissue_mask].numpy()
                         tissue_evidence = evidence[:, tissue_mask].numpy()
-                        tissue_coordinates = coordinates[tissue_mask].numpy()
+                        geometry = resolve_geometry(
+                            paths[tissue_index] if paths else None,
+                            tile_size,
+                            legacy_offset=legacy_tile_offset,
+                        )
+                        tissue_coordinates = geometry.centers(coordinates[tissue_mask].numpy())
                         if (
                             tissue_attention.shape[1]
                             != tissue_coordinates.shape[0]
@@ -1342,7 +1293,7 @@ def evaluate_with_attention(
                             "class_probabilities": bag_class_probabilities,
                             "image_path": image_path,
                             "output_path": output_path,
-                            "tile_size": tile_size,
+                            "tile_size": geometry.tile_size,
                             "thumbnail_size": thumbnail_size,
                             "render_dpi": render_dpi,
                         }
@@ -1401,6 +1352,8 @@ def evaluate_with_attention(
                                 "bag_level": bag_level,
                                 "slide_name": str(slide_name),
                                 "tissue_name": tissue_name,
+                                "tile_size": geometry.tile_size,
+                                "legacy_tile_offset": geometry.legacy_offset,
                                 "true_class": true_class,
                                 "predicted_class": predicted_class,
                                 "predicted_probability": predicted_probability,
@@ -1521,6 +1474,7 @@ def main() -> None:
         thumbnail_size=int(visualization.get("thumbnail_size", 512)),
         render_dpi=render_dpi,
         render_workers=render_workers,
+        legacy_tile_offset=args.legacy_tile_offset,
     )
     summary_path = Path(output_dir) / f"attention_summary_{split}.json"
     with summary_path.open("w", encoding="utf-8") as summary_file:

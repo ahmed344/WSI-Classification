@@ -1375,6 +1375,41 @@ def test_heatmap_tiles_use_one_vectorized_collection_per_axis() -> None:
         plt.close(figure)
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_heatmap_geometry_per_tissue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                     legacy: bool) -> None:
+    """Render a slide with each tissue's actual patch footprint, preserving row order."""
+    data_root = tmp_path / "data"
+    _write_fixture_dataset(data_root)
+    config = _pipeline_config(data_root, "slide")
+    dataset = create_bag_dataset(config, "train")
+    dataset.indices = dataset.indices[:1]
+    sample = dataset[0]
+    sizes = [448, 448] if legacy else [224, 448]
+    if not legacy:
+        for path, size in zip(sample["provenance"]["tiles_paths"], sizes):
+            Path(path).with_suffix(".json").write_text(json.dumps({
+                "extraction_version": 2, "tile_size": size, "level": 0,
+                "coordinate_convention": "center", "magnification": 20 if size == 224 else 40,
+            }))
+    calls = []
+    monkeypatch.setattr(visualize_attention, "save_attention_evidence_figure",
+                        lambda **kwargs: calls.append(kwargs))
+    torch.manual_seed(42)
+    rows = visualize_attention.evaluate_with_attention(
+        model=visualize_attention.create_model(config),
+        dataloader=DataLoader(dataset, collate_fn=collate_fn),
+        device=torch.device("cpu"), class_names=dataset.class_folders,
+        data_root=str(data_root), output_dir=str(tmp_path / "maps"),
+        bag_level="slide", legacy_tile_offset=legacy,
+    )
+    assert [row["tile_size"] for row in rows] == sizes
+    assert [call["tile_size"] for call in calls] == sizes
+    for index, call in enumerate(calls):
+        centers = sample["coordinates"][sample["tissue_indices"] == index].numpy()
+        np.testing.assert_array_equal(call["coordinates"], centers + (224 if legacy else 0))
+
+
 @pytest.mark.parametrize("render_workers", [1, 2])
 def test_visualization_summary_includes_evidence_diagnostics(
     tmp_path: Path,

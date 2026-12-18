@@ -1,9 +1,9 @@
-"""
-Attention heatmap generation for tissue-level DG-SSM-MIL models.
-"""
+"""Render per-tissue attention for DG-SSM-MIL tissue and slide bags."""
 import argparse
 import json
 import os
+import sys
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import matplotlib.patches as patches
@@ -14,29 +14,23 @@ import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-try:
-    import openslide
-except ImportError:  # pragma: no cover - environment dependent.
-    openslide = None
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-try:
-    from .config_loader import (
-        get_coordinate_columns,
-        load_config,
-        resolve_device,
-        resolve_feature_file_suffix,
-    )
-    from .dataset import DGSSMMILTissueDataset, collate_fn
-    from .evaluate import load_trained_model
-except ImportError:
-    from config_loader import (  # type: ignore
-        get_coordinate_columns,
-        load_config,
-        resolve_device,
-        resolve_feature_file_suffix,
-    )
-    from dataset import DGSSMMILTissueDataset, collate_fn  # type: ignore
-    from evaluate import load_trained_model  # type: ignore
+from dg_ssm_mil.config_loader import (
+    get_coordinate_columns,
+    load_config,
+    resolve_device,
+    resolve_feature_file_suffix,
+)
+from dg_ssm_mil.dataset import DGSSMMILTissueDataset, collate_fn
+from dg_ssm_mil.evaluate import load_trained_model
+from feature_extraction.geometry import resolve_geometry
+from feature_extraction.heatmap import (
+    configure_spatial_axis,
+    draw_tissue_thumbnail,
+    load_tissue_thumbnail as load_thumbnail,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -82,6 +76,11 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Maximum number of tissues to visualize.",
     )
+    parser.add_argument(
+        "--legacy-tile-offset",
+        action="store_true",
+        help="Treat legacy CSV coordinates as the top-left corners read by the old extractor.",
+    )
     return parser.parse_args()
 
 
@@ -91,11 +90,11 @@ def create_dataset_for_split(
     class_folders: Optional[List[str]] = None,
 ) -> DGSSMMILTissueDataset:
     """
-    Create a tissue-level DG dataset for one split.
+    Create a DG dataset with the checkpoint's bag level for one split.
 
     Args:
         config (Dict[str, Any]): Parsed DG-SSM-MIL configuration.
-        split (str): Dataset split, either `train` or `val`.
+        split (str): Dataset split, either `train`, `val`, or `test`.
         class_folders (Optional[List[str]]): Optional class folder order from
             the checkpoint.
 
@@ -153,31 +152,9 @@ def load_tissue_thumbnail(
     tissue_name: str,
     thumbnail_size: int,
 ) -> Optional[np.ndarray]:
-    """
-    Load a tissue thumbnail from the slide directory when available.
-
-    Args:
-        feature_path (str): Path to the feature file in the tissue slide directory.
-        tissue_name (str): Tissue name used to infer the `.ome.tiff` filename.
-        thumbnail_size (int): Width and height of the thumbnail request.
-
-    Returns:
-        Optional[np.ndarray]: RGB thumbnail array, or None if unavailable.
-    """
-    if openslide is None:
-        return None
-    slide_dir = os.path.dirname(feature_path)
-    tissue_slide_path = os.path.join(slide_dir, f"{tissue_name}.ome.tiff")
-    if not os.path.exists(tissue_slide_path):
-        return None
-    try:
-        slide = openslide.OpenSlide(tissue_slide_path)
-        thumbnail = slide.get_thumbnail(size=(thumbnail_size, thumbnail_size))
-        slide.close()
-        return np.asarray(thumbnail)
-    except Exception as exc:
-        tqdm.write(f"Warning: Could not load thumbnail {tissue_slide_path}: {exc}")
-        return None
+    """Load an RGB tissue thumbnail, or None if unavailable."""
+    path = Path(feature_path).with_name(f"{tissue_name}.ome.tiff")
+    return load_thumbnail(path if path.is_file() else None, thumbnail_size)
 
 
 def normalize_attention(attention: np.ndarray) -> np.ndarray:
@@ -264,32 +241,6 @@ def draw_attention_rectangles(
         axis.add_patch(rect)
 
 
-def configure_spatial_axis(
-    axis: plt.Axes,
-    tile_coords: np.ndarray,
-    tile_size: int,
-) -> None:
-    """
-    Apply coordinate limits and styling to a heatmap axis.
-
-    Args:
-        axis (plt.Axes): Matplotlib axis to configure.
-        tile_coords (np.ndarray): Raw coordinates with shape `[n_tiles, 2]`.
-        tile_size (int): Pixel size of each square tile.
-
-    Returns:
-        None: Axis styling is applied in-place.
-    """
-    x_min = float(tile_coords[:, 0].min()) - tile_size // 2
-    x_max = float(tile_coords[:, 0].max()) + tile_size // 2
-    y_min = float(tile_coords[:, 1].min()) - tile_size // 2
-    y_max = float(tile_coords[:, 1].max()) + tile_size // 2
-    axis.set_xlim(x_min, x_max)
-    axis.set_ylim(y_max, y_min)
-    axis.set_aspect("equal", adjustable="box")
-    axis.axis("off")
-
-
 def visualize_attention_heatmap(
     attention: np.ndarray,
     tile_coords: np.ndarray,
@@ -331,23 +282,10 @@ def visualize_attention_heatmap(
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     fig, axes = plt.subplots(1, 2, figsize=(8, 4))
 
-    thumbnail = load_tissue_thumbnail(feature_path, tissue_name, thumbnail_size)
-    if thumbnail is not None:
-        axes[0].imshow(thumbnail)
-        axes[0].axis("off")
-    else:
-        axes[0].text(
-            0.5,
-            0.5,
-            "Thumbnail\nNot Available",
-            ha="center",
-            va="center",
-            fontsize=10,
-        )
-        axes[0].axis("off")
-
+    path = Path(feature_path).with_name(f"{tissue_name}.ome.tiff")
+    dimensions = draw_tissue_thumbnail(axes[0], path if path.is_file() else None, thumbnail_size)
     draw_attention_rectangles(axes[1], tile_coords, attention, tile_size)
-    configure_spatial_axis(axes[1], tile_coords, tile_size)
+    configure_spatial_axis(axes[1], tile_coords, tile_size, dimensions)
     scalar_mappable = plt.cm.ScalarMappable(
         cmap=plt.cm.jet,
         norm=plt.Normalize(vmin=0.0, vmax=100.0),
@@ -388,6 +326,10 @@ def build_top_tile_rows(
     top_indices: np.ndarray,
     slide_name: str,
     tissue_name: str,
+    *,
+    tile_indices: Optional[np.ndarray] = None,
+    tile_size: int = 448,
+    legacy_tile_offset: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     Build summary rows for high-attention tiles.
@@ -398,6 +340,9 @@ def build_top_tile_rows(
         top_indices (np.ndarray): Selected high-attention tile indices.
         slide_name (str): Slide directory name.
         tissue_name (str): Tissue name.
+        tile_indices: CSV row indices of the retained tiles for this tissue.
+        tile_size: Level-zero tile width used to render the heatmap.
+        legacy_tile_offset: Whether the displayed centers include a half-tile offset.
 
     Returns:
         List[Dict[str, Any]]: Per-tile attention summary rows.
@@ -409,7 +354,9 @@ def build_top_tile_rows(
                 "slide_name": slide_name,
                 "tissue_name": tissue_name,
                 "rank": rank_idx,
-                "tile_index": int(tile_idx),
+                "tile_index": int(tile_indices[tile_idx] if tile_indices is not None else tile_idx),
+                "tile_size": tile_size,
+                "legacy_tile_offset": legacy_tile_offset,
                 "x": float(tile_coords[tile_idx, 0]),
                 "y": float(tile_coords[tile_idx, 1]),
                 "attention": float(attention[tile_idx]),
@@ -444,9 +391,10 @@ def generate_attention_heatmaps(
     output_dir: str,
     split: str,
     max_tissues: Optional[int],
+    legacy_tile_offset: bool = False,
 ) -> List[Dict[str, Any]]:
     """
-    Generate DG attention heatmaps for one tissue-level split.
+    Generate per-tissue DG attention heatmaps for one split.
 
     Args:
         config (Dict[str, Any]): Parsed DG-SSM-MIL configuration.
@@ -454,6 +402,7 @@ def generate_attention_heatmaps(
         output_dir (str): Directory where attention artifacts are written.
         split (str): Dataset split to visualize.
         max_tissues (Optional[int]): Optional maximum number of tissues to process.
+        legacy_tile_offset: Apply the half-tile correction to legacy coordinates.
 
     Returns:
         List[Dict[str, Any]]: Per-tissue attention summary rows.
@@ -511,84 +460,91 @@ def generate_attention_heatmaps(
             probabilities = torch.softmax(logits, dim=1)
             predicted_label = int(torch.argmax(logits, dim=1).cpu().item())
             true_label = int(labels.cpu().item())
-            attention = outputs["attention_weights"][0].detach().cpu().numpy()
-            valid_mask = masks[0].detach().cpu().numpy()
-            attention = attention[valid_mask]
-            selected_tile_indices = (
-                batch["tile_indices"][0][batch["masks"][0]].detach().cpu().numpy()
-            )
-
+            valid = batch["masks"][0]
+            bag_attention = outputs["attention_weights"][0].detach().cpu()[valid].numpy()
+            bag_indices = batch["tile_indices"][0][valid].numpy()
+            membership = batch["tissue_indices"][0][valid].numpy()
             slide_name = batch["slide_names"][0]
-            tissue_name = batch["tissue_names"][0]
-            feature_path = batch["feature_paths"][0]
-            tiles_path = batch["tiles_paths"][0]
-            tile_coords = load_raw_coordinates(
-                tiles_path,
-                coordinate_columns,
-                False,
-            )
-            if np.any(selected_tile_indices < 0) or np.any(
-                selected_tile_indices >= len(tile_coords)
-            ):
-                raise ValueError(
-                    f"Invalid retained tile indices for {tiles_path}: "
-                    f"CSV has {len(tile_coords)} rows."
-                )
-            tile_coords = tile_coords[selected_tile_indices]
-            if len(attention) != len(tile_coords):
-                raise ValueError("Attention and retained coordinate counts differ.")
-            top_indices = select_top_attention_indices(
-                attention,
-                int(top_k_tiles) if top_k_tiles is not None else None,
-                float(top_percentile) if top_percentile is not None else None,
-            )
-
-            slide_safe = safe_filename(slide_name)
-            tissue_safe = safe_filename(tissue_name)
-            output_path = os.path.join(
-                output_dir,
-                f"{slide_safe}_{tissue_safe}_dg_attention.png",
-            )
             predicted_probability = float(probabilities[0, predicted_label].cpu().item())
-            visualize_attention_heatmap(
-                attention=attention,
-                tile_coords=tile_coords,
-                top_indices=top_indices,
-                output_path=output_path,
-                slide_name=slide_name,
-                tissue_name=tissue_name,
-                true_class=class_names[true_label],
-                predicted_class=class_names[predicted_label],
-                predicted_probability=predicted_probability,
-                feature_path=feature_path,
-                tile_size=tile_size,
-                thumbnail_size=thumbnail_size,
-            )
-            tile_rows = build_top_tile_rows(
-                attention,
-                tile_coords,
-                top_indices,
-                slide_name,
-                tissue_name,
-            )
-            top_tile_rows.extend(tile_rows)
-            attention_entropy = float(-np.sum(attention * np.log(attention + 1e-8)))
-            summary_rows.append(
-                {
-                    "slide_name": slide_name,
-                    "tissue_name": tissue_name,
-                    "true_class": class_names[true_label],
-                    "predicted_class": class_names[predicted_label],
-                    "predicted_probability": predicted_probability,
-                    "max_attention": float(np.max(attention)),
-                    "mean_attention": float(np.mean(attention)),
-                    "attention_entropy": attention_entropy,
-                    "num_tiles": int(len(attention)),
-                    "heatmap_path": output_path,
-                    "top_tiles": tile_rows,
-                }
-            )
-            processed_count += 1
+
+            # Tile indices are local CSV rows, even when inference uses a whole slide.
+            for index, tissue_name in enumerate(batch["bag_tissue_names"][0]):
+                if max_tissues is not None and processed_count >= max_tissues:
+                    break
+                retained = membership == index
+                if not retained.any():
+                    continue
+                attention = bag_attention[retained]
+                tile_indices = bag_indices[retained]
+                feature_path = batch["bag_feature_paths"][0][index]
+                tiles_path = batch["bag_tiles_paths"][0][index]
+                geometry = resolve_geometry(tiles_path, tile_size, legacy_tile_offset)
+                raw_coords = load_raw_coordinates(tiles_path, coordinate_columns, False)
+                if np.any(tile_indices < 0) or np.any(tile_indices >= len(raw_coords)):
+                    raise ValueError(
+                        f"Invalid retained tile indices for {tiles_path}: "
+                        f"CSV has {len(raw_coords)} rows."
+                    )
+                tile_coords = geometry.centers(raw_coords[tile_indices])
+                top_indices = select_top_attention_indices(
+                    attention,
+                    int(top_k_tiles) if top_k_tiles is not None else None,
+                    float(top_percentile) if top_percentile is not None else None,
+                )
+
+                output_path = os.path.join(
+                    output_dir,
+                    f"{safe_filename(slide_name)}_{safe_filename(tissue_name)}_dg_attention.png",
+                )
+                visualize_attention_heatmap(
+                    attention=attention,
+                    tile_coords=tile_coords,
+                    top_indices=top_indices,
+                    output_path=output_path,
+                    slide_name=slide_name,
+                    tissue_name=tissue_name,
+                    true_class=class_names[true_label],
+                    predicted_class=class_names[predicted_label],
+                    predicted_probability=predicted_probability,
+                    feature_path=feature_path,
+                    tile_size=geometry.tile_size,
+                    thumbnail_size=thumbnail_size,
+                )
+                tile_rows = build_top_tile_rows(
+                    attention,
+                    tile_coords,
+                    top_indices,
+                    slide_name,
+                    tissue_name,
+                    tile_indices=tile_indices,
+                    tile_size=geometry.tile_size,
+                    legacy_tile_offset=geometry.legacy_offset,
+                )
+                top_tile_rows.extend(tile_rows)
+                mass = float(attention.sum())
+                within_tissue = attention / mass if mass > 0 else attention
+                summary_rows.append(
+                    {
+                        "slide_name": slide_name,
+                        "tissue_name": tissue_name,
+                        "bag_level": dataset.bag_level,
+                        "tile_size": geometry.tile_size,
+                        "legacy_tile_offset": geometry.legacy_offset,
+                        "true_class": class_names[true_label],
+                        "predicted_class": class_names[predicted_label],
+                        "predicted_probability": predicted_probability,
+                        "max_attention": float(np.max(attention)),
+                        "mean_attention": float(np.mean(attention)),
+                        "attention_mass": mass,
+                        "attention_entropy": float(
+                            -np.sum(within_tissue * np.log(within_tissue + 1e-8))
+                        ),
+                        "num_tiles": int(len(attention)),
+                        "heatmap_path": output_path,
+                        "top_tiles": tile_rows,
+                    }
+                )
+                processed_count += 1
 
     summary_path = os.path.join(output_dir, f"attention_summary_{split}.json")
     with open(summary_path, "w", encoding="utf-8") as summary_file:
@@ -637,6 +593,7 @@ def main() -> None:
         output_dir=output_dir,
         split=split,
         max_tissues=max_tissues,
+        legacy_tile_offset=args.legacy_tile_offset,
     )
 
 
